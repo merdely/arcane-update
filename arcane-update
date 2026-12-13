@@ -2,11 +2,15 @@
 # arcane-update — find image updates across every Arcane environment, let you
 # skip any, then apply the rest:
 #
-#   regular images  → `projects upgrade <project> <services…>` (only the services
-#                      whose image you didn't skip); standalone → `containers update`
-#   *-patched images → pull upstream → vuln scan → Copacetic patch → redeploy
-#                      projects. If the patch fails: (optionally) drop
-#                      "-patched" from the compose file and redeploy on upstream.
+#   regular images  → pull → vuln scan. If the new image has fixable OS-package
+#                      vulns: Copacetic patch → compose `image:` switched to
+#                      "<ref>-patched" → project redeployed. Otherwise (or if the
+#                      patch fails): `projects upgrade <project> <services…>`.
+#                      Standalone containers → `containers update` (never patched).
+#   *-patched images → pull upstream → vuln scan → Copacetic patch → redeploy.
+#                      If the new upstream has nothing fixable, the compose file
+#                      is switched back to the plain upstream tag. If the patch
+#                      fails: (optionally) drop "-patched" and redeploy on upstream.
 #
 # Needs: arcane-cli >= 3.x (configured with server-url + api-key), jq >= 1.6, curl, gum
 #
@@ -16,6 +20,7 @@
 #   ARCANE_AUTH_HEADER           (default: X-API-Key)
 #   ARCANE_PATCH_SUFFIX          (default: patched)
 #   SCAN_TIMEOUT / PATCH_TIMEOUT (seconds; default 1800 / 2700)
+#   PATCH_SEVERITY               (same as --patch-severity)
 
 set -uo pipefail
 
@@ -27,7 +32,8 @@ PATCH_TIMEOUT="${PATCH_TIMEOUT:-2700}"
 POLL="${POLL_INTERVAL:-5}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/arcane-update"
 
-DRY_RUN=0 ASSUME_YES=0 REFRESH=1 FALLBACK=ask ONLY_ENV="" DEBUG_DIR=""
+DRY_RUN=0 ASSUME_YES=0 REFRESH=1 FALLBACK=ask ONLY_ENV="" DEBUG_DIR="" AUTO_PATCH=1
+PATCH_SEVERITY="${PATCH_SEVERITY:-}"
 
 usage() {
   cat <<EOF
@@ -38,6 +44,9 @@ usage: ${0##*/} [options]
   -a, --agent NAME|ID  only this agent/environment (comma-separate for several)
       --no-refresh     use Arcane's cached update info instead of re-checking registries
       --no-fallback    never rewrite compose files when a patch fails
+      --no-auto-patch  don't scan/patch regular images; always re-patch -patched ones
+      --patch-severity LIST  only fixable vulns of these severities trigger a patch
+                       (comma list of critical,high,medium,low,unknown; default: all)
       --debug DIR      save every raw API/CLI response into DIR (for troubleshooting)
   -h, --help
 EOF
@@ -50,6 +59,8 @@ while (($#)); do
     -a|--agent|-e|--env) ONLY_ENV=${2:?}; shift ;;
     --no-refresh) REFRESH=0 ;;
     --no-fallback) FALLBACK=never ;;
+    --no-auto-patch) AUTO_PATCH=0 ;;
+    --patch-severity) PATCH_SEVERITY=${2:?}; shift ;;
     --debug) DEBUG_DIR=${2:?}; mkdir -p "$DEBUG_DIR"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 1 ;;
@@ -89,10 +100,12 @@ CANDS="$TMP/candidates.tsv"; RESULTS="$TMP/results.tsv"; : >"$CANDS"; : >"$RESUL
 JQ_NORM='
 def lc: walk(if type=="object" then with_entries(.key |= ascii_downcase) else . end);
 lc
-| if type=="object" and has("data")
-     and ((keys - ["success","data","pagination","message","error","counts","meta"]) == [])
-  then .data else . end
-| if type=="object" and has("items") then .items else . end'
+| if type=="object" and has("data") and (has("id") | not) then .data else . end
+| if type=="object" and has("items") and (has("id") | not) then .items else . end
+| if type=="object" and (has("id") | not)
+     and ([.agents, .environments, .containers, .projects, .images, .results] | map(select(type=="array")) | length) == 1
+  then [.agents, .environments, .containers, .projects, .images, .results][] | select(type=="array")
+  else . end'
 
 # shellcheck disable=2090
 export ARCANE_URL ARCANE_API_KEY AUTH_HEADER JQ_NORM DEBUG_DIR TMP POLL SCAN_TIMEOUT PATCH_TIMEOUT
@@ -114,6 +127,7 @@ acli_json() {
 }
 
 # plain CLI call (text output), non-interactive
+# shellcheck disable=2329
 cli() { "$ARCANE_CLI" --no-color --yes "$@"; }
 
 # raw REST (for things the CLI doesn't expose, e.g. image patching).
@@ -134,35 +148,56 @@ api() {
 image_id() { acli_json --agent "$1" images get "$2" 2>/dev/null | jq -r '.id // empty'; }
 
 # shellcheck disable=2329
-wait_scan() {  # env ref
-  local end=$((SECONDS + SCAN_TIMEOUT)) st
+wait_scan() {  # env ref [image-id] → prints the scan summary JSON once completed
+  local end=$((SECONDS + SCAN_TIMEOUT)) s st
   while ((SECONDS < end)); do
-    st=$(acli_json --agent "$1" images vulnerabilities image "$2" --summary 2>/dev/null | jq -r '(.status // "") | ascii_downcase')
-    case $st in completed|complete|success|succeeded|done) return 0 ;; failed|error) return 1 ;; esac
+    s=$(acli_json --agent "$1" images vulnerabilities image "$2" --summary 2>/dev/null) || s='{}'
+    # ignore a summary that belongs to a different (older) image than the one we pulled
+    st=$(jq -r --arg iid "${3:-}" 'if $iid != "" and (.imageid // "") != "" and .imageid != $iid then "stale"
+                                   else (.status // "") | ascii_downcase end' <<<"$s" 2>/dev/null)
+    case $st in completed|complete|success|succeeded|done) printf '%s\n' "$s"; return 0 ;; failed|error) return 1 ;; esac
     sleep "$POLL"
   done
   return 1
 }
 
 # shellcheck disable=2329
-wait_patch() {  # env patch-id ref → prints final record
-  local end=$((SECONDS + PATCH_TIMEOUT)) rec st
+scan_image() {  # env ref [image-id] → trigger a scan, wait, print summary JSON
+  cli --agent "$1" images vulnerabilities scan "$2" >/dev/null 2>&1
+  wait_scan "$@"
+}
+
+# patch records (the list is oldest-first; sort params are a harmless hint if unsupported)
+patch_list() {
+  api GET "/$API_SCOPE/$1/images/patches?limit=100&sort=createdAt&order=desc" 2>/dev/null \
+    | jq -c 'if type=="array" then . else [] end' 2>/dev/null || echo '[]'
+}
+
+# shellcheck disable=2329
+wait_patch() {  # eid patch-id upstream-ref upstream-image-id patched-ref patched-id-before old-ids-json
+  local end=$((SECONDS + PATCH_TIMEOUT)) rec st now
   while ((SECONDS < end)); do
-    rec=$(api GET "/$API_SCOPE/$1/images/patches?limit=50" 2>/dev/null | jq -c --arg id "$2" --arg ref "$3" '
-      (if type=="array" then . else [] end) as $l
-      | ( ($l | map(select($id != "" and ((.id|tostring) == $id))) | first)
-          // ($l | map(select(any(..; type=="string" and . == $ref))) | first) ) // {}')
+    rec=$(patch_list "$1" | jq -c --arg id "$2" --arg ref "$3" --arg iid "$4" --arg pref "$5" --argjson old "${7:-[]}" '
+      def n: tostring | sub("^docker\\.io/"; "") | sub("^library/"; "");
+      (map(select($id != "" and (.id|tostring) == $id)) | first)
+      // (map(select(((.id|tostring) as $i | $old | index($i) | not)
+                    and ((.originalref // "" | n) == ($ref|n) or (.patchedref // "" | n) == ($pref|n)
+                         or (.originalimageid // "") == $iid))) | last)
+      // {}' 2>/dev/null)
     [[ -n $rec ]] || rec='{}'
     st=$(jq -r '(.status // "") | ascii_downcase' <<<"$rec")
     case $st in
       completed|complete|success|succeeded) echo "$rec"; return 0 ;;
       failed|error|cancelled|canceled)      echo "$rec"; return 1 ;;
+      "") # record not visible (paging/order): the -patched tag moving means it finished
+          now=$(image_id "$1" "$5")
+          if [[ -n $now && $now != "$6" ]]; then echo '{"status":"completed","note":"detected via new patched image"}'; return 0; fi ;;
     esac
     sleep "$POLL"
   done
   echo '{"status":"timeout"}'; return 1
 }
-export -f dbg acli_json cli api image_id wait_scan wait_patch
+export -f dbg acli_json cli api image_id wait_scan scan_image patch_list wait_patch
 
 # HTTP status only (for probing)
 api_status() {
@@ -186,9 +221,17 @@ record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$RESULTS"; }  # stat
 # ── 1. discover ─────────────────────────────────────────────────────────────
 envs=$(acli_json agents list --all 2>/dev/null || acli_json agents list) \
   || die "could not list agents (check '$ARCANE_CLI doctor')"
-mapfile -t ENVS < <(jq -r '(if type=="array" then . else [] end)[] | select(.enabled != false)
-                           | [(.id|tostring), (.name // .hostname // (.id|tostring))] | @tsv' <<<"$envs")
-((${#ENVS[@]})) || die "no agents found"
+# Search the whole response for agent-shaped objects, so the exact JSON layout doesn't matter.
+mapfile -t ENVS < <(jq -r '[.. | objects | select(has("id") and has("name")
+                                  and (has("apiurl") or has("enabled") or has("status")))]
+                           | unique_by(.id|tostring)[] | select(.enabled != false and .enabled != "false")
+                           | [(.id|tostring), (.name|tostring)] | @tsv' <<<"$envs")
+if ((${#ENVS[@]} == 0)); then
+  warn "raw '$ARCANE_CLI agents list --output json' response (first 600 chars):"
+  "$ARCANE_CLI" --output json --no-color agents list --all 2>&1 | head -c 600 >&2; echo >&2
+  die "no agents found in that JSON — paste the above so the parser can be fixed"
+fi
+info "agents: $(printf '%s\n' "${ENVS[@]}" | cut -f2 | paste -sd' ' -)"
 
 # Which REST prefix does this server use for per-agent routes? (only needed for patching)
 API_SCOPE=""
@@ -218,13 +261,22 @@ discover_env() {
   # (no empty fields: bash `read` collapses consecutive tabs)
   # shellcheck disable=2016
   local common='
-    ($pl | if type=="array" then . else [] end | map({key: (.name // ""), value: (.id|tostring)}) | from_entries) as $pid
-    | def cname: (((.names // [.name // .id]) | if type=="array" then .[0] else . end) // "" | tostring | ltrimstr("/"));
+    ($pl | if type=="array" then . else [] end) as $pa
+    | ($pa | map({key: (.name // ""), value: (.id|tostring)}) + map(select(.dirname) | {key: .dirname, value: (.id|tostring)})
+           | from_entries) as $pid
+    | ([$pa[] | (.id|tostring) as $p | (.runtimeservices // [])[] | select((.containerid // "") != "")
+        | {key: (.containerid[0:12]), value: {p: $p, s: (.name // "")}}] | from_entries) as $byc
+    | def upd: (.currentversion // "") as $c | (.latestversion // "") as $l
+        | if $l != "" and $l != $c then (if $c == "" then $l else "\($c) → \($l)" end)
+          else (if $c == "" then "" else "\($c), " end) + "new digest "
+               + ((.latestdigest // "") | ltrimstr("sha256:") | .[0:12]) end;
+      def cname: (((.names // [.name // .id]) | if type=="array" then .[0] else . end) // "" | tostring | ltrimstr("/"));
       def proj:  (((.labels // {})["com.docker.compose.project"])
                   // (if (.projectname|type)=="string" then .projectname else null end)
                   // (if (.project|type)=="string" then .project else "" end));
       def svc:   (((.labels // {})["com.docker.compose.service"]) // .servicename // .service // "" | tostring);
-      def cref:  "\(.id)|\(cname)|\($pid[proj] // "")|\(svc)";'
+      def cref:  ($byc[(.id // "")[0:12]] // {}) as $m
+                 | "\(.id)|\(cname)|\($m.p // $pid[proj] // "")|\(svc | if . == "" then ($m.s // "") else . end)";'
 
   # regular images with an update (not blocked by cool-down)
   jq -r --argjson pl "$pl" --arg sfx "-$PATCH_SUFFIX" --arg eid "$eid" --arg en "$en" "$common"'
@@ -234,8 +286,7 @@ discover_env() {
     | group_by(.image)[]
     | (.[0].updateinfo) as $u
     | [$eid, $en, "regular", .[0].image, "-",
-       ((($u.currentversion // "") | if . == "" then "" else . + " → " end)
-          + ($u.latestversion // (($u.latestdigest // "new digest")[0:19]))),
+       ($u | upd),
        (map(cref) | join(";"))] | @tsv' <<<"$ul" >>"$CANDS"
 
   # patched images: check their *upstream* ref
@@ -245,7 +296,7 @@ discover_env() {
     up=${img%-"$PATCH_SUFFIX"}
     chk=$(acli_json --agent "$eid" images updates check "$up" 2>/dev/null) || chk='{}'
     case $(jq -r 'if .hasupdate == true then "yes" elif .hasupdate == false and ((.error // "") == "") then "no" else "unknown" end' <<<"$chk") in
-      yes) row="upstream $(jq -r '((.currentversion // "") | if .=="" then "" else .+" → " end) + (.latestversion // ((.latestdigest // "new digest")[0:19]))' <<<"$chk")" ;;
+      yes) row="upstream $(jq -r "$common"' upd' --argjson pl '[]' <<<"$chk")" ;;
       no)  record skip "$en" "$img" "patched; upstream already current"; continue ;;
       *)   row="upstream status unknown (will pull to find out)" ;;
     esac
@@ -266,11 +317,12 @@ mapfile -t ROWS <"$CANDS"
 
 # ── 2. choose ───────────────────────────────────────────────────────────────
 summary() {
-  local n ok skip fail
-  ok=$(grep -c '^ok' "$RESULTS"); skip=$(grep -c '^skip' "$RESULTS"); fail=$(grep -c '^fail' "$RESULTS")
+  local n ok wrn skip fail
+  ok=$(grep -c '^ok' "$RESULTS"); wrn=$(grep -c '^warn' "$RESULTS")
+  skip=$(grep -c '^skip' "$RESULTS"); fail=$(grep -c '^fail' "$RESULTS")
   echo
   gum style --border rounded --padding "0 2" --bold --border-foreground 212 \
-    "Arcane update run — $(date '+%F %R')" "✔ $ok done   ⏭ $skip skipped   ✗ $fail failed"
+    "Arcane update run — $(date '+%F %R')" "✔ $ok done   ! $wrn warnings   ⏭ $skip skipped   ✗ $fail failed"
   if [[ -s $RESULTS ]]; then
     sort -t$'\t' -k1,1r -k2,2 "$RESULTS" | awk -F'\t' '
       { icon = ($1=="ok") ? "✔" : ($1=="skip") ? "⏭" : ($1=="warn") ? "!" : "✗";
@@ -294,6 +346,10 @@ done
 
 gum style --bold "Found ${#ROWS[@]} update(s):"
 printf '  %s\n' "${labels[@]}"
+if ((AUTO_PATCH)) && [[ -n $API_SCOPE ]]; then
+  info "  each new image is scanned; compose services with fixable OS vulns${PATCH_SEVERITY:+ ($PATCH_SEVERITY)} get a Copacetic"
+  info "  -$PATCH_SUFFIX image (compose switched + project redeployed); --no-auto-patch turns this off"
+fi
 echo
 
 SELECTED=()
@@ -320,14 +376,30 @@ fi
 ((ASSUME_YES)) || gum confirm "Update ${#SELECTED[@]} item(s) now?" || { warn "aborted"; exit 1; }
 
 # ── 3. apply ────────────────────────────────────────────────────────────────
-num() { jq -r --arg k "$1" '(.[$k] // 0) | if type=="array" then length elif type=="number" then . else 0 end' 2>/dev/null || echo 0; }
 
-apply_regular() {  # eid en img inf conts
-  local eid=$1 en=$2 img=$3 inf=$4 conts=$5 c cid cname cproj csvc pid p
-  local -A svcs=(); local okn=0 errs=() _
+projects_of() {  # conts → unique "pid" lines (non-empty)
+  tr ';' '\n' <<<"$1" | awk -F'|' '$3 != "" && !s[$3]++ { print $3 }'
+}
+standalone_of() { tr ';' '\n' <<<"$1" | awk -F'|' 'NF && $3 == "" { print $2 }'; }
+conts_in() { tr ';' '\n' <<<"$1" | awk -F'|' -v p="$2" 'NF && $3 == p' | paste -sd';' -; }  # conts pid ("" = standalone)
+pname() { jq -r --arg id "$2" '.[]? | select((.id|tostring)==$id) | .name' <<<"${PROJ_CACHE[$1]:-[]}" | head -n1; }
+declare -A PROJ_CACHE=()
+
+# the tag Arcane/Copacetic gives the patched copy of REF (we pass the suffix explicitly)
+patched_ref_of() {
+  [[ $1 == *@* ]] && return 1   # digest-pinned: no tag to suffix
+  if [[ ${1##*/} == *:* ]]; then echo "$1-$PATCH_SUFFIX"; else echo "$1:latest-$PATCH_SUFFIX"; fi
+}
+
+# Update containers/services using IMG the normal way (Arcane pulls + recreates).
+# Sets UP_OK (count) and UP_ERRS instead of recording, so callers can label the result.
+upgrade_conts() {  # eid en img conts
+  local eid=$1 en=$2 img=$3 conts=$4 c cid cname cproj csvc pid p cs
+  local -A svcs=(); local okn=0 errs=()
   IFS=';' read -ra cs <<<"$conts"
   for c in "${cs[@]}"; do
     IFS='|' read -r cid cname cproj csvc <<<"$c"
+    [[ -n $cid ]] || continue
     if [[ -n $cproj && -n $csvc ]]; then
       [[ " ${svcs[$cproj]:-} " == *" $csvc "* ]] || svcs[$cproj]+="${svcs[$cproj]:+ }$csvc"
     elif spin "[$en] updating $cname → $img…" cli --agent "$eid" containers update "$cid"; then
@@ -346,16 +418,172 @@ apply_regular() {  # eid en img inf conts
       errs+=("$p: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)")
     fi
   done
-  if ((${#errs[@]})); then record fail "$en" "$img" "$(IFS='; '; echo "${errs[*]}")"
-  else record ok "$en" "$img" "updated ($inf) — $okn project/container(s)"; fi
+  UP_OK=$okn UP_ERRS=$(IFS=';'; echo "${errs[*]}")
 }
 
-projects_of() {  # conts → unique "pid" lines (non-empty)
-  tr ';' '\n' <<<"$1" | awk -F'|' '$3 != "" && !s[$3]++ { print $3 }'
+# Bring a project up after its compose file changed. `up` only recreates what changed and
+# doesn't pull (the -patched tag is local-only); `redeploy` (pulls everything) is the fallback.
+deploy_project() {  # eid en pid label
+  spin "[$1] $4: deploying…" cli --agent "$1" projects up "$3" \
+    || spin "[$1] $4: 'up' failed, trying redeploy…" cli --agent "$1" projects redeploy "$3"
 }
-standalone_of() { tr ';' '\n' <<<"$1" | awk -F'|' 'NF && $3 == "" { print $2 }'; }
-pname() { jq -r --arg id "$2" '.[]? | select((.id|tostring)==$id) | .name' <<<"${PROJ_CACHE[$1]:-[]}" | head -n1; }
-declare -A PROJ_CACHE=()
+
+# Rewrite every `image:` line in a project's main compose file that refers to FROM:
+#   mode=patch   → append "-<suffix>" to the tag (":latest-<suffix>" if untagged)
+#   mode=unpatch → strip "-<suffix>"
+# docker.io/, library/ and implicit :latest spelling differences are tolerated; the
+# file keeps its own spelling. Saves via Arcane. On failure RT_ERR says why.
+retarget_compose() {  # eid pid from mode
+  local eid=$1 pid=$2 from=$3 mode=$4 cc="" f rc
+  RT_ERR=""
+  [[ -z $API_SCOPE ]] || cc=$(api GET "/$API_SCOPE/$eid/projects/$pid/compose" 2>/dev/null | jq -r '.composecontent // empty' 2>/dev/null)
+  [[ -n $cc || -z $API_SCOPE ]] || cc=$(api GET "/$API_SCOPE/$eid/projects/$pid" 2>/dev/null | jq -r '.composecontent // empty' 2>/dev/null)
+  [[ -n $cc ]] || cc=$(acli_json --agent "$eid" projects get "$pid" 2>/dev/null | jq -r '.composecontent // empty')
+  [[ -n $cc ]] || { RT_ERR="couldn't read compose file"; return 1; }
+  f="$TMP/compose.$pid.$RANDOM.yaml"
+  awk -v from="$from" -v mode="$mode" -v sfx="-$PATCH_SUFFIX" '
+    function norm(r) {
+      sub(/^(docker\.io|index\.docker\.io|registry-1\.docker\.io)\//, "", r); sub(/^library\//, "", r)
+      if (r !~ /@/ && r !~ /:[^\/]*$/) r = r ":latest"
+      return r
+    }
+    BEGIN { nf = norm(from) }
+    match($0, /^[[:space:]]*image:[[:space:]]*/) {
+      pre = substr($0, 1, RLENGTH); r = substr($0, RLENGTH + 1); tail = ""; q = ""
+      if (match(r, /[[:space:]]+(#.*)?$/)) { tail = substr(r, RSTART); r = substr(r, 1, RSTART - 1) }
+      if (r ~ /^["\047].*["\047]$/) { q = substr(r, 1, 1); r = substr(r, 2, length(r) - 2) }
+      if (norm(r) == nf) {
+        if (mode == "patch") to = (r ~ /:[^\/]*$/) ? r sfx : r ":latest" sfx
+        else { to = r; if (substr(to, length(to) - length(sfx) + 1) == sfx) to = substr(to, 1, length(to) - length(sfx)) }
+        print pre q to q tail; n++; next
+      }
+    }
+    { print } END { exit(n ? 0 : 3) }' <<<"$cc" >"$f"; rc=$?
+  if ((rc == 3)); then RT_ERR="'$from' not found in the main compose file (include/env var?)"; return 3; fi
+  ((rc == 0)) || { RT_ERR="couldn't rewrite compose file"; return 1; }
+  cmp -s "$f" <(printf '%s\n' "$cc") && return 0
+  if ! spin "saving compose file…" cli --agent "$eid" projects update "$pid" --file "$f"; then
+    RT_ERR="compose update failed: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)"; return 1
+  fi
+}
+
+# Switch every project in CONTS from IMG to its -patched / plain upstream tag and deploy.
+# Projects that can't be switched are left to the caller via SWITCH_FAILED (a conts list).
+switch_projects() {  # eid en img mode conts label [status-if-ok]
+  local eid=$1 en=$2 img=$3 mode=$4 conts=$5 label=$6 st=${7:-ok} pid p done_=() bad=()
+  SWITCH_FAILED=""
+  while read -r pid; do
+    [[ -n $pid ]] || continue
+    p=$(pname "$eid" "$pid"); p=${p:-$pid}
+    if ! retarget_compose "$eid" "$pid" "$img" "$mode"; then
+      record warn "$en" "$p" "couldn't switch compose ($mode): $RT_ERR"
+      SWITCH_FAILED+="${SWITCH_FAILED:+;}$(conts_in "$conts" "$pid")"; continue
+    fi
+    if deploy_project "$eid" "$en" "$pid" "$p"; then done_+=("$p")
+    else bad+=("$p"); record fail "$en" "$p" "compose switched ($mode) but deploy failed: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)"; fi
+  done < <(projects_of "$conts")
+  ((${#done_[@]})) && record "$st" "$en" "$img" "$label; compose → $([[ $mode == patch ]] && echo "-$PATCH_SUFFIX" || echo upstream), deployed: ${done_[*]}"
+  ((${#bad[@]} == 0))
+}
+
+# The scan's count of vulns Copacetic can fix — the same rule as Arcane's fixableCount
+# (class os-pkgs with a fixedVersion), minus ignored ones. Prints a number or "?" (unknown).
+fixable_count() {  # eid ref summary-json
+  local total list
+  local -a sev=(); [[ -n $PATCH_SEVERITY ]] && sev=(--severity "$PATCH_SEVERITY")
+  total=$(jq -r '.summary.total // empty' <<<"$3" 2>/dev/null)
+  [[ $total == 0 ]] && { echo 0; return; }
+  list=$(acli_json --agent "$1" images vulnerabilities image "$2" --all "${sev[@]}" 2>/dev/null) || { echo '?'; return; }
+  jq -r --arg filtered "${PATCH_SEVERITY:+1}" '
+    [.. | objects | select(has("vulnerabilityid") and has("pkgname"))] as $v
+    | if ($v | length) == 0 then (if $filtered == "1" then "0" else "?" end)
+      elif ($v | any(has("class")) | not) then "?"
+      else [$v[] | select(.class == "os-pkgs" and ((.fixedversion // "") | test("\\S")) and .ignored != true)] | length
+      end' <<<"$list" 2>/dev/null || echo '?'
+}
+
+# Scan an image we just pulled. Sets SCAN_FX to the fixable count ("?" if unknown).
+scan_fixable() {  # eid en ref image-id
+  SCAN_FX='?'
+  if spin "[$2] scanning $3 for vulnerabilities…" scan_image "$1" "$3" "$4"; then
+    SCAN_FX=$(fixable_count "$1" "$3" "$(tail -n1 <<<"$SPIN_OUT")")
+  else
+    warn "[$2] scan of $3 didn't complete cleanly"
+  fi
+}
+
+# Copacetic-patch image IID (tagged REF) into PREF. 0 = a new patched image was built.
+# Sets PATCH_REC (patch record JSON) and PATCH_ERR.
+run_patch() {  # eid en ref iid pref
+  local eid=$1 en=$2 ref=$3 iid=$4 pref=$5 pre_p post_p resp patch_id old_ids
+  PATCH_REC='{}' PATCH_ERR=""
+  pre_p=$(image_id "$eid" "$pref")
+  old_ids=$(patch_list "$eid" | jq -c 'map(.id|tostring)' 2>/dev/null) || old_ids='[]'
+  # scanId → "report" mode: patch exactly the packages the scan flagged (what the UI does);
+  # without a stored report fall back to updating all outdated OS packages.
+  resp=$(api POST "/$API_SCOPE/$eid/images/$iid/patch" "$(jq -nc --arg s "$iid" --arg x "$PATCH_SUFFIX" '{scanId: $s, suffix: $x}')" 2>"$TMP/patch.err") \
+    || resp=$(api POST "/$API_SCOPE/$eid/images/$iid/patch" "$(jq -nc --arg x "$PATCH_SUFFIX" '{suffix: $x}')" 2>"$TMP/patch.err")
+  if [[ -z $resp ]]; then PATCH_ERR=$(<"$TMP/patch.err"); return 1; fi
+  patch_id=$(jq -r '.id // .patch.id // empty' <<<"$resp" 2>/dev/null)
+  spin "[$en] patching $ref with Copacetic (this can take a while)…" wait_patch "$eid" "$patch_id" "$ref" "$iid" "$pref" "$pre_p" "${old_ids:-[]}"
+  PATCH_REC=$(tail -n1 <<<"$SPIN_OUT"); [[ -n $PATCH_REC ]] || PATCH_REC='{}'
+  post_p=$(image_id "$eid" "$pref")
+  if [[ $(jq -r '(.status // "")|ascii_downcase' <<<"$PATCH_REC" 2>/dev/null) =~ ^(completed|complete|success|succeeded)$ \
+        && -n $post_p && $post_p != "$pre_p" ]]; then
+    return 0
+  fi
+  PATCH_ERR=$(jq -r '.error // .message // empty' <<<"$PATCH_REC" 2>/dev/null)
+  [[ -n $PATCH_ERR ]] || PATCH_ERR="status '$(jq -r '.status // "unknown"' <<<"$PATCH_REC" 2>/dev/null)'"
+  [[ -n $post_p && $post_p == "$pre_p" ]] && PATCH_ERR+=", and $pref was not rebuilt"
+  return 1
+}
+pkgs_note() { jq -r '.packagesupdated // empty | "\(.) package(s) updated"' <<<"$PATCH_REC" 2>/dev/null; }
+fx_note() { if [[ $1 == '?' ]]; then echo "an unknown number of fixable vulns"; else echo "$1 fixable vuln(s)"; fi; }
+
+# plain update of CONTS; records the outcome
+upgrade_and_record() {  # eid en img inf conts note [status-if-ok]
+  upgrade_conts "$1" "$2" "$3" "$5"
+  if [[ -n $UP_ERRS ]]; then record fail "$2" "$3" "$UP_ERRS${6:+ ($6)}"
+  else record "${7:-ok}" "$2" "$3" "updated ($4) — $UP_OK project/container(s)${6:+; $6}"; fi
+}
+
+apply_regular() {  # eid en img inf conts
+  local eid=$1 en=$2 img=$3 inf=$4 conts=$5 pre new pref fx pc sa
+  pref=$(patched_ref_of "$img") || pref=""
+  pc=$(projects_of "$conts")
+  # Only compose services can be pointed at a -patched tag; everything else updates as before.
+  if ((!AUTO_PATCH)) || [[ -z $API_SCOPE || -z $pref || -z $pc ]] || is_arcane "$img"; then
+    upgrade_and_record "$eid" "$en" "$img" "$inf" "$conts"; return
+  fi
+
+  pre=$(image_id "$eid" "$img")
+  if ! spin "[$en] pulling $img…" cli --agent "$eid" images pull "$img"; then
+    upgrade_and_record "$eid" "$en" "$img" "$inf" "$conts" "pull for vuln scan failed, not scanned" warn; return
+  fi
+  new=$(image_id "$eid" "$img")
+  [[ -n $new && $new != "$pre" ]] || info "[$en] $img: pull didn't change the local image; scanning it anyway"
+
+  scan_fixable "$eid" "$en" "$img" "$new"; fx=$SCAN_FX
+  if [[ $fx == 0 ]]; then
+    upgrade_and_record "$eid" "$en" "$img" "$inf" "$conts" "scan: no fixable OS vulns${PATCH_SEVERITY:+ ($PATCH_SEVERITY)}"; return
+  fi
+
+  if ! run_patch "$eid" "$en" "$img" "$new" "$pref"; then
+    upgrade_and_record "$eid" "$en" "$img" "$inf" "$conts" \
+      "$(fx_note "$fx") but patch failed: ${PATCH_ERR:0:160} — running UNPATCHED" warn
+    return
+  fi
+  if [[ $(jq -r '.packagesupdated // ""' <<<"$PATCH_REC" 2>/dev/null) == 0 ]]; then
+    upgrade_and_record "$eid" "$en" "$img" "$inf" "$conts" "Copacetic found nothing to update, kept unpatched"; return
+  fi
+
+  # patched: point compose projects at the -patched tag; standalone + unswitchable → plain update
+  local note; note=$(pkgs_note)
+  switch_projects "$eid" "$en" "$img" patch "$conts" "updated ($inf), patched $(fx_note "$fx")${note:+ ($note)}"
+  sa=$(conts_in "$conts" "")
+  [[ -n $SWITCH_FAILED$sa ]] && upgrade_and_record "$eid" "$en" "$img" "$inf" "${SWITCH_FAILED}${SWITCH_FAILED:+${sa:+;}}$sa" \
+    "these run UNPATCHED (standalone or compose not switchable)" warn
+}
 
 redeploy_projects() {  # eid en img conts label
   local eid=$1 en=$2 img=$3 conts=$4 label=$5 pid p names=() bad=()
@@ -373,39 +601,8 @@ redeploy_projects() {  # eid en img conts label
   record ok "$en" "$img" "$label; redeployed: ${names[*]:-none}"
 }
 
-unpatch_projects() {  # eid en img up conts → rewrite compose image: …-patched → upstream, redeploy
-  local eid=$1 en=$2 img=$3 up=$4 conts=$5 pid p cc f any=0
-  while read -r pid; do
-    [[ -n $pid ]] || continue
-    p=$(pname "$eid" "$pid"); p=${p:-$pid}
-    cc=$(acli_json --agent "$eid" projects get "$pid" 2>/dev/null | jq -r '.composecontent // empty')
-    [[ -n $cc || -z $API_SCOPE ]] || cc=$(api GET "/$API_SCOPE/$eid/projects/$pid" 2>/dev/null | jq -r '.composecontent // empty')
-    if [[ -z $cc ]]; then record fail "$en" "$p" "fallback: couldn't read compose file — remove -$PATCH_SUFFIX by hand"; continue; fi
-    f="$TMP/compose.$pid.yaml"
-    if ! awk -v from="$img" -v to="$up" '
-        match($0, /^[[:space:]]*image:[[:space:]]*/) {
-          pre = substr($0, 1, RLENGTH); r = substr($0, RLENGTH + 1); tail = ""; q = ""
-          if (match(r, /[[:space:]]+(#.*)?$/)) { tail = substr(r, RSTART); r = substr(r, 1, RSTART - 1) }
-          if (r ~ /^["\047].*["\047]$/) { q = substr(r, 1, 1); r = substr(r, 2, length(r) - 2) }
-          if (r == from) { print pre q to q tail; n++; next }
-        }
-        { print } END { exit(n ? 0 : 3) }' <<<"$cc" >"$f"; then
-      record fail "$en" "$p" "fallback: '$img' not found in main compose file (include/env var?) — edit by hand"; continue
-    fi
-    if ! spin "[$en] $p: switching to $up…" cli --agent "$eid" projects update "$pid" --file "$f"; then
-      record fail "$en" "$p" "fallback: compose update failed: $(tail -n1 <<<"$SPIN_OUT")"; continue
-    fi
-    if spin "[$en] redeploying $p…" cli --agent "$eid" projects redeploy "$pid"; then
-      record warn "$en" "$p" "patch failed → now running UNPATCHED $up (compose edited)"; any=1
-    else
-      record fail "$en" "$p" "fallback: compose switched to $up but redeploy failed"
-    fi
-  done < <(projects_of "$conts")
-  return $((any ? 0 : 1))
-}
-
 apply_patched() {  # eid en img up inf conts
-  local eid=$1 en=$2 img=$3 up=$4 inf=$5 conts=$6 pre_up new_up pre_p post_p resp patch_id rec err
+  local eid=$1 en=$2 img=$3 up=$4 inf=$5 conts=$6 pre_up new_up fx sa
   if [[ -z $API_SCOPE ]]; then record fail "$en" "$img" "upstream has an update, but the patch API wasn't found — patch by hand"; return; fi
   pre_up=$(image_id "$eid" "$up")
   if ! spin "[$en] pulling $up…" cli --agent "$eid" images pull "$up"; then
@@ -415,34 +612,30 @@ apply_patched() {  # eid en img up inf conts
   [[ -n $new_up ]] || { record fail "$en" "$img" "pulled $up but can't find it in Arcane"; return; }
   if [[ $new_up == "$pre_up" ]]; then record skip "$en" "$img" "pulled $up: no new upstream image"; return; fi
 
-  spin "[$en] scanning $up…" bash -c 'cli --agent "$0" images vulnerabilities scan "$1" >/dev/null 2>&1; wait_scan "$0" "$1"' "$eid" "$up" \
-    || warn "[$en] scan of $up didn't complete cleanly; patching all outdated OS packages instead"
-
-  pre_p=$(image_id "$eid" "$img")
-  resp=$(api POST "/$API_SCOPE/$eid/images/$new_up/patch" '{}' 2>"$TMP/patch.err") \
-    || resp=$(api POST "/$API_SCOPE/$eid/images/$new_up/patch" '{"mode":"update-all"}' 2>"$TMP/patch.err")
-  if [[ -z $resp ]]; then err=$(<"$TMP/patch.err")
-  else
-    patch_id=$(jq -r '.id // .patch.id // empty' <<<"$resp" 2>/dev/null)
-    spin "[$en] patching $up with Copacetic (this can take a while)…" wait_patch "$eid" "$patch_id" "$up"
-    rec=$SPIN_OUT
-    post_p=$(image_id "$eid" "$img")
-    if [[ $(jq -r '(.status // "")|ascii_downcase' <<<"$rec" 2>/dev/null) =~ ^(completed|complete|success|succeeded)$ \
-          && -n $post_p && $post_p != "$pre_p" ]]; then
-      redeploy_projects "$eid" "$en" "$img" "$conts" "patched new upstream ($inf)"
-      return
-    fi
-    err=$(jq -r '.error // .message // empty' <<<"$rec" 2>/dev/null)
-    [[ -n $err ]] || err="status '$(jq -r '.status // "unknown"' <<<"$rec" 2>/dev/null)'"
-    [[ -n $post_p && $post_p == "$pre_p" ]] && err+=", and $img was not rebuilt"
+  scan_fixable "$eid" "$en" "$up" "$new_up"; fx=$SCAN_FX
+  if ((AUTO_PATCH)) && [[ $fx == 0 && -n $(projects_of "$conts") ]]; then
+    # nothing left to patch: run the plain upstream image (next run treats it as regular again)
+    switch_projects "$eid" "$en" "$img" unpatch "$conts" \
+      "new upstream ($inf) has no fixable OS vulns${PATCH_SEVERITY:+ ($PATCH_SEVERITY)}, patch not needed"
+    sa=$(standalone_of "$conts" | paste -sd' ' -)
+    [[ -n $SWITCH_FAILED || -z $sa ]] || record warn "$en" "$img" "standalone container(s) not touched, do by hand: $sa"
+    [[ -z $SWITCH_FAILED ]] && return
+    info "[$en] couldn't switch every project back to $up; patching for the rest"
+    conts=$SWITCH_FAILED
   fi
 
-  record fail "$en" "$img" "patch failed: ${err:0:200}"
+  if run_patch "$eid" "$en" "$up" "$new_up" "$img"; then
+    local note; note=$(pkgs_note)
+    redeploy_projects "$eid" "$en" "$img" "$conts" "patched new upstream ($inf${note:+; $note})"
+    return
+  fi
+
+  record fail "$en" "$img" "patch failed: ${PATCH_ERR:0:200}"
   [[ $FALLBACK == never ]] && return
   local ps; ps=$(projects_of "$conts" | while read -r id; do pname "$eid" "$id"; done | paste -sd, -)
   [[ -n $ps ]] || return
   if ((ASSUME_YES)) || gum confirm "Patch of $up failed. Switch [$ps] on $en to unpatched $up and redeploy?"; then
-    unpatch_projects "$eid" "$en" "$img" "$up" "$conts"
+    switch_projects "$eid" "$en" "$img" unpatch "$conts" "patch failed → now running UNPATCHED $up" warn
   else
     record skip "$en" "$img" "left on old patched image (you declined fallback)"
   fi
