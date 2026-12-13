@@ -245,6 +245,32 @@ done
 [[ -n $API_SCOPE ]] || warn "couldn't find Arcane's image-patch API — patched images will be reported, not patched (try --debug)"
 export API_SCOPE
 
+# "name<TAB>image-id" for every container on the agent
+container_images() {
+  acli_json --agent "$1" containers list --all 2>/dev/null | jq -r '(if type=="array" then . else [] end)[]
+    | [((.names // [.name // ""]) | if type=="array" then .[0] else . end | tostring | ltrimstr("/")), (.imageid // "")] | @tsv'
+}
+
+# names of containers in CONTS that exist but don't run image ID EXPECTED
+stale_conts() {  # eid conts expected-image-id
+  [[ -n $3 && -n $2 ]] || return 0
+  awk -F'\t' -v want="$(tr ';' '\n' <<<"$2" | awk -F'|' 'NF { print $2 }' | paste -sd'|' -)" -v id="$3" '
+    BEGIN { n = split(want, w, "|"); for (i = 1; i <= n; i++) W[w[i]] = 1 }
+    ($1 in W) && $2 != id { print $1 }' <<<"$(container_images "$1")"
+}
+
+# Was the current -patched image built from upstream image UP_ID? yes / no / unknown (no patch history)
+patched_from() {  # eid patched-ref patched-image-id upstream-image-id
+  patch_list "$1" | jq -r --arg p "$2" --arg pid "$3" --arg up "$4" '
+    def n: tostring | sub("^(docker\\.io|index\\.docker\\.io|registry-1\\.docker\\.io)/"; "") | sub("^library/"; "");
+    map(select(((.status // "") | ascii_downcase) == "completed" and ((.patchedref // "") | n) == ($p | n))) as $r
+    | ($r | map(select($pid != "" and (.patchedimageid // "") == $pid)) | last) as $exact
+    | if $exact != null then (if $exact.originalimageid == $up then "yes" else "no" end)
+      elif ($r | any(.originalimageid == $up)) then "yes"
+      elif ($r | length) > 0 then "no"
+      else "unknown" end' 2>/dev/null || echo unknown
+}
+
 discover_env() {
   local eid=$1 en=$2 cl ul pl
   if ((REFRESH)); then
@@ -289,15 +315,25 @@ discover_env() {
        ($u | upd),
        (map(cref) | join(";"))] | @tsv' <<<"$ul" >>"$CANDS"
 
-  # patched images: check their *upstream* ref
-  local row img up chk
+  # patched images: check their *upstream* ref. Arcane treats -patched tags as local
+  # builds, so it never reports them outdated. "Upstream current" isn't enough either: an
+  # earlier run may have pulled upstream without the patch or the redeploy landing.
+  local row img up chk tag upid stale
   while IFS=$'\t' read -r img conts; do
     [[ -n $img ]] || continue
     up=${img%-"$PATCH_SUFFIX"}
     chk=$(acli_json --agent "$eid" images updates check "$up" 2>/dev/null) || chk='{}'
     case $(jq -r 'if .hasupdate == true then "yes" elif .hasupdate == false and ((.error // "") == "") then "no" else "unknown" end' <<<"$chk") in
       yes) row="upstream $(jq -r "$common"' upd' --argjson pl '[]' <<<"$chk")" ;;
-      no)  record skip "$en" "$img" "patched; upstream already current"; continue ;;
+      no)  tag=$(image_id "$eid" "$img"); upid=$(image_id "$eid" "$up")
+           stale=$(stale_conts "$eid" "$conts" "$tag" | paste -sd' ' -)
+           if [[ -n $upid && $(patched_from "$eid" "$img" "$tag" "$upid") == no ]]; then
+             row="upstream already pulled, but -$PATCH_SUFFIX was built from an older image (will re-patch)"
+           elif [[ -n $stale ]]; then
+             row="-$PATCH_SUFFIX image is newer than what's running in: $stale (will redeploy)"
+           else
+             record skip "$en" "$img" "patched; upstream already current"; continue
+           fi ;;
       *)   row="upstream status unknown (will pull to find out)" ;;
     esac
     printf '%s\t%s\tpatched\t%s\t%s\t%s\t%s\n' "$eid" "$en" "$img" "$up" "$row" "$conts" >>"$CANDS"
@@ -424,8 +460,26 @@ upgrade_conts() {  # eid en img conts
 # Bring a project up after its compose file changed. `up` only recreates what changed and
 # doesn't pull (the -patched tag is local-only); `redeploy` (pulls everything) is the fallback.
 deploy_project() {  # eid en pid label
-  spin "[$1] $4: deploying…" cli --agent "$1" projects up "$3" \
-    || spin "[$1] $4: 'up' failed, trying redeploy…" cli --agent "$1" projects redeploy "$3"
+  spin "[$2] $4: deploying…" cli --agent "$1" projects up "$3" \
+    || spin "[$2] $4: 'up' failed, trying redeploy…" cli --agent "$1" projects redeploy "$3"
+}
+
+# After a deploy, make sure the project's containers in CONTS really run image EXPECTED.
+# Compose skips containers it thinks are unchanged, so force-recreate once if needed.
+ensure_running() {  # eid en pid label conts expected-image-id → sets ENSURE_ERR
+  local eid=$1 en=$2 pid=$3 p=$4 c st
+  ENSURE_ERR=""
+  [[ -n $6 ]] || return 0
+  c=$(conts_in "$5" "$pid")
+  st=$(stale_conts "$eid" "$c" "$6" | paste -sd' ' -)
+  [[ -z $st ]] && return 0
+  if [[ -n $API_SCOPE ]]; then
+    warn "[$en] $p: $st still on the old image after deploy; force-recreating"
+    spin "[$en] $p: force-recreating…" api POST "/$API_SCOPE/$eid/projects/$pid/deploy?action=up" '{"forceRecreate":true,"pullPolicy":"never"}'
+    st=$(stale_conts "$eid" "$c" "$6" | paste -sd' ' -)
+    [[ -z $st ]] && return 0
+  fi
+  ENSURE_ERR="deployed, but still running the old image: $st"; return 1
 }
 
 # Rewrite every `image:` line in a project's main compose file that refers to FROM:
@@ -470,8 +524,10 @@ retarget_compose() {  # eid pid from mode
 # Switch every project in CONTS from IMG to its -patched / plain upstream tag and deploy.
 # Projects that can't be switched are left to the caller via SWITCH_FAILED (a conts list).
 switch_projects() {  # eid en img mode conts label [status-if-ok]
-  local eid=$1 en=$2 img=$3 mode=$4 conts=$5 label=$6 st=${7:-ok} pid p done_=() bad=()
+  local eid=$1 en=$2 img=$3 mode=$4 conts=$5 label=$6 st=${7:-ok} pid p done_=() bad=() want
   SWITCH_FAILED=""
+  if [[ $mode == patch ]]; then want=$(image_id "$eid" "$(patched_ref_of "$img")")
+  else want=$(image_id "$eid" "${img%-"$PATCH_SUFFIX"}"); fi
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
@@ -479,8 +535,11 @@ switch_projects() {  # eid en img mode conts label [status-if-ok]
       record warn "$en" "$p" "couldn't switch compose ($mode): $RT_ERR"
       SWITCH_FAILED+="${SWITCH_FAILED:+;}$(conts_in "$conts" "$pid")"; continue
     fi
-    if deploy_project "$eid" "$en" "$pid" "$p"; then done_+=("$p")
-    else bad+=("$p"); record fail "$en" "$p" "compose switched ($mode) but deploy failed: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)"; fi
+    if ! deploy_project "$eid" "$en" "$pid" "$p"; then
+      bad+=("$p"); record fail "$en" "$p" "compose switched ($mode) but deploy failed: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)"
+    elif ! ensure_running "$eid" "$en" "$pid" "$p" "$conts" "$want"; then
+      bad+=("$p"); record fail "$en" "$p" "compose switched ($mode): $ENSURE_ERR"
+    else done_+=("$p"); fi
   done < <(projects_of "$conts")
   ((${#done_[@]})) && record "$st" "$en" "$img" "$label; compose → $([[ $mode == patch ]] && echo "-$PATCH_SUFFIX" || echo upstream), deployed: ${done_[*]}"
   ((${#bad[@]} == 0))
@@ -585,19 +644,22 @@ apply_regular() {  # eid en img inf conts
     "these run UNPATCHED (standalone or compose not switchable)" warn
 }
 
-redeploy_projects() {  # eid en img conts label
-  local eid=$1 en=$2 img=$3 conts=$4 label=$5 pid p names=() bad=()
+redeploy_projects() {  # eid en img conts label  (img = the -patched ref the containers should run)
+  local eid=$1 en=$2 img=$3 conts=$4 label=$5 pid p names=() bad=() want
+  want=$(image_id "$eid" "$img")
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
-    if spin "[$en] redeploying $p…" cli --agent "$eid" projects redeploy "$pid"; then names+=("$p")
+    if spin "[$en] redeploying $p…" cli --agent "$eid" projects redeploy "$pid"; then :
     # redeploy also tries to pull; a local-only -patched tag can make that fail → plain up
-    elif spin "[$en] redeploy failed, trying 'up' for $p…" cli --agent "$eid" projects up "$pid"; then names+=("$p (via up)")
-    else bad+=("$p"); fi
+    elif spin "[$en] redeploy failed, trying 'up' for $p…" cli --agent "$eid" projects up "$pid"; then p+=" (via up)"
+    else bad+=("$p"); continue; fi
+    if ensure_running "$eid" "$en" "$pid" "$p" "$conts" "$want"; then names+=("$p")
+    else bad+=("$p: $ENSURE_ERR"); fi
   done < <(projects_of "$conts")
   local sa; sa=$(standalone_of "$conts" | paste -sd' ' -)
   [[ -n $sa ]] && record warn "$en" "$img" "standalone container(s) not redeployed, do by hand: $sa"
-  if ((${#bad[@]})); then record fail "$en" "$img" "$label; redeploy FAILED for: ${bad[*]}"; return 1; fi
+  if ((${#bad[@]})); then record fail "$en" "$img" "$label; redeploy FAILED for: $(IFS=';'; echo "${bad[*]}")"; return 1; fi
   record ok "$en" "$img" "$label; redeployed: ${names[*]:-none}"
 }
 
@@ -610,7 +672,16 @@ apply_patched() {  # eid en img up inf conts
   fi
   new_up=$(image_id "$eid" "$up")
   [[ -n $new_up ]] || { record fail "$en" "$img" "pulled $up but can't find it in Arcane"; return; }
-  if [[ $new_up == "$pre_up" ]]; then record skip "$en" "$img" "pulled $up: no new upstream image"; return; fi
+  if [[ $new_up == "$pre_up" ]]; then
+    local tag stale; tag=$(image_id "$eid" "$img")
+    if [[ $(patched_from "$eid" "$img" "$tag" "$new_up") != no ]]; then
+      stale=$(stale_conts "$eid" "$conts" "$tag" | paste -sd' ' -)
+      if [[ -n $stale ]]; then redeploy_projects "$eid" "$en" "$img" "$conts" "-$PATCH_SUFFIX image was built but not running ($stale)"
+      else record skip "$en" "$img" "pulled $up: no new upstream image"; fi
+      return
+    fi
+    info "[$en] -$PATCH_SUFFIX was built from an older $up; re-patching"
+  fi
 
   scan_fixable "$eid" "$en" "$up" "$new_up"; fx=$SCAN_FX
   if ((AUTO_PATCH)) && [[ $fx == 0 && -n $(projects_of "$conts") ]]; then
