@@ -259,16 +259,32 @@ stale_conts() {  # eid conts expected-image-id
     ($1 in W) && $2 != id { print $1 }' <<<"$(container_images "$1")"
 }
 
-# Was the current -patched image built from upstream image UP_ID? yes / no / unknown (no patch history)
-patched_from() {  # eid patched-ref patched-image-id upstream-image-id
-  patch_list "$1" | jq -r --arg p "$2" --arg pid "$3" --arg up "$4" '
-    def n: tostring | sub("^(docker\\.io|index\\.docker\\.io|registry-1\\.docker\\.io)/"; "") | sub("^library/"; "");
-    map(select(((.status // "") | ascii_downcase) == "completed" and ((.patchedref // "") | n) == ($p | n))) as $r
-    | ($r | map(select($pid != "" and (.patchedimageid // "") == $pid)) | last) as $exact
-    | if $exact != null then (if $exact.originalimageid == $up then "yes" else "no" end)
-      elif ($r | any(.originalimageid == $up)) then "yes"
-      elif ($r | length) > 0 then "no"
-      else "unknown" end' 2>/dev/null || echo unknown
+# Completed patches that produced PATCHED-REF, newest first (server-side sort; createdAt
+# strings mix UTC and local offsets, so don't re-sort them here). Uses Arcane's search, so
+# history older than the newest 100 patches (of all images) is still found.
+patch_records() {  # eid patched-ref
+  local name=${2##*/}; name=${name%%[:@]*}
+  api GET "/$API_SCOPE/$1/images/patches?limit=50&sort=createdAt&order=desc&search=$(jq -rn --arg s "$name" '$s|@uri')" 2>/dev/null \
+    | jq -c --arg p "$2" '
+        def n: tostring | sub("^(docker\\.io|index\\.docker\\.io|registry-1\\.docker\\.io)/"; "") | sub("^library/"; "");
+        if type=="array" then . else [] end
+        | map(select(((.status // "") | ascii_downcase) == "completed" and ((.patchedref // "") | n) == ($p | n)))' \
+        2>/dev/null || echo '[]'
+}
+
+# "imageid digest" of the upstream image the current -patched tag was last built from
+patch_source() {  # eid patched-ref
+  [[ -n $API_SCOPE ]] || return 0
+  patch_records "$1" "$2" | jq -r '.[0] // empty | "\(.originalimageid // "") \((.originaldigest // "") | sub("^[^@]*@"; ""))"'
+}
+
+# Was the current -patched tag built from upstream image UP (an image ID or registry digest)?
+# yes / no / unknown (no patch history). Arcane often leaves patchedImageId empty, so the
+# newest completed patch for that tag is taken as what the tag holds.
+patched_from() {  # eid patched-ref upstream-id-or-digest
+  local src; src=$(patch_source "$1" "$2")
+  [[ -n ${src// } ]] || { echo unknown; return; }
+  [[ -n $3 && " $src " == *" $3 "* ]] && echo yes || echo no
 }
 
 discover_env() {
@@ -333,7 +349,7 @@ discover_env() {
   # patched images: check their *upstream* ref. Arcane treats -patched tags as local
   # builds, so it never reports them outdated. "Upstream current" isn't enough either: an
   # earlier run may have pulled upstream without the patch or the redeploy landing.
-  local row img up chk tag upid stale
+  local row img up chk tag upid stale latest
   while IFS=$'\t' read -r img conts; do
     [[ -n $img ]] || continue
     up=${img%-"$PATCH_SUFFIX"}
@@ -342,8 +358,19 @@ discover_env() {
       yes) row="upstream $(jq -r "$common"' upd' --argjson pl '[]' <<<"$chk")" ;;
       no)  tag=$(image_id "$eid" "$img"); upid=$(image_id "$eid" "$up")
            stale=$(stale_conts "$eid" "$conts" "$tag" | paste -sd' ' -)
-           if [[ -n $upid && $(patched_from "$eid" "$img" "$tag" "$upid") == no ]]; then
+           # Without a local upstream image (e.g. pruned as unused) Arcane has nothing to
+           # compare and says "no update": compare the registry digest with what we patched.
+           latest=$(jq -r '.latestdigest // empty' <<<"$chk")
+           if [[ -z $upid ]]; then
+             case $(patched_from "$eid" "$img" "$latest") in
+               no)      row="upstream has a new image (${latest:7:12}) since -$PATCH_SUFFIX was built (will pull + patch)" ;;
+               unknown) row="upstream not pulled locally and no patch history (will pull to find out)" ;;
+               *)       row="" ;;
+             esac
+           elif [[ $(patched_from "$eid" "$img" "$upid") == no ]]; then
              row="upstream already pulled, but -$PATCH_SUFFIX was built from an older image (will re-patch)"
+           else row=""; fi
+           if [[ -n $row ]]; then :
            elif [[ -n $stale ]]; then
              row="-$PATCH_SUFFIX image is newer than what's running in: $stale (will redeploy)"
            else
@@ -687,15 +714,17 @@ apply_patched() {  # eid en img up inf conts
   fi
   new_up=$(image_id "$eid" "$up")
   [[ -n $new_up ]] || { record fail "$en" "$img" "pulled $up but can't find it in Arcane"; return; }
-  if [[ $new_up == "$pre_up" ]]; then
-    local tag stale; tag=$(image_id "$eid" "$img")
-    if [[ $(patched_from "$eid" "$img" "$tag" "$new_up") != no ]]; then
+  # Nothing new pulled (or upstream wasn't local, so we can't tell from the pull): decide
+  # from patch history whether -patched already holds this upstream image.
+  if [[ $new_up == "$pre_up" || -z $pre_up ]]; then
+    local tag stale pf; tag=$(image_id "$eid" "$img"); pf=$(patched_from "$eid" "$img" "$new_up")
+    if [[ $pf == yes || ( $pf == unknown && -n $pre_up ) ]]; then
       stale=$(stale_conts "$eid" "$conts" "$tag" | paste -sd' ' -)
       if [[ -n $stale ]]; then redeploy_projects "$eid" "$en" "$img" "$conts" "-$PATCH_SUFFIX image was built but not running ($stale)"
       else record skip "$en" "$img" "pulled $up: no new upstream image"; fi
       return
     fi
-    info "[$en] -$PATCH_SUFFIX was built from an older $up; re-patching"
+    [[ $pf == no ]] && info "[$en] -$PATCH_SUFFIX was built from an older $up; re-patching"
   fi
 
   scan_fixable "$eid" "$en" "$up" "$new_up"; fx=$SCAN_FX
