@@ -2,12 +2,13 @@
 # arcane-update — find image updates across every Arcane environment, let you
 # skip any, then apply the rest:
 #
-#   regular images  → Arcane's per-container update (same as "Update" in the UI)
+#   regular images  → `projects upgrade <project> <services…>` (only the services
+#                      whose image you didn't skip); standalone → `containers update`
 #   *-patched images → pull upstream → vuln scan → Copacetic patch → redeploy
 #                      projects. If the patch fails: (optionally) drop
 #                      "-patched" from the compose file and redeploy on upstream.
 #
-# Needs: arcane CLI (configured with server-url + api-key), jq >= 1.6, curl, gum
+# Needs: arcane-cli >= 3.x (configured with server-url + api-key), jq >= 1.6, curl, gum
 #
 # Env overrides:
 #   ARCANE_URL / ARCANE_API_KEY  (default: read from ~/.config/arcanecli.yml)
@@ -34,7 +35,7 @@ usage: ${0##*/} [options]
 
   -n, --dry-run        find updates and show the plan, change nothing
   -y, --yes            no prompts: update everything found, auto-fallback on failed patches
-  -e, --env NAME|ID    only this environment (repeatable via comma: a,b)
+  -a, --agent NAME|ID  only this agent/environment (comma-separate for several)
       --no-refresh     use Arcane's cached update info instead of re-checking registries
       --no-fallback    never rewrite compose files when a patch fails
       --debug DIR      save every raw API/CLI response into DIR (for troubleshooting)
@@ -46,7 +47,7 @@ while (($#)); do
   case $1 in
     -n|--dry-run) DRY_RUN=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
-    -e|--env) ONLY_ENV=${2:?}; shift ;;
+    -a|--agent|-e|--env) ONLY_ENV=${2:?}; shift ;;
     --no-refresh) REFRESH=0 ;;
     --no-fallback) FALLBACK=never ;;
     --debug) DEBUG_DIR=${2:?}; mkdir -p "$DEBUG_DIR"; shift ;;
@@ -60,7 +61,13 @@ die()  { gum style --foreground 196 "✗ $*" >&2; exit 1; }
 info() { gum style --foreground 245 "$*" >&2; }
 warn() { gum style --foreground 214 "! $*" >&2; }
 
-for c in arcane jq curl gum; do command -v "$c" >/dev/null || { echo "missing dependency: $c" >&2; exit 1; }; done
+# The binary is "arcane" from go install, "arcane-cli" from the AUR. Override with ARCANE_CLI=…
+if [[ -z ${ARCANE_CLI:-} ]]; then
+  for c in arcane-cli arcane; do command -v "$c" >/dev/null && { ARCANE_CLI=$c; break; }; done
+fi
+[[ -n ${ARCANE_CLI:-} ]] || { echo "missing dependency: arcane-cli" >&2; exit 1; }
+export ARCANE_CLI
+for c in jq curl gum; do command -v "$c" >/dev/null || { echo "missing dependency: $c" >&2; exit 1; }; done
 
 # ── config ──────────────────────────────────────────────────────────────────
 cfg_get() {
@@ -70,14 +77,15 @@ cfg_get() {
 ARCANE_URL="${ARCANE_URL:-$(cfg_get 'server[-_]?url')}"
 ARCANE_API_KEY="${ARCANE_API_KEY:-$(cfg_get 'api[-_]?key')}"
 ARCANE_URL="${ARCANE_URL%/}"; ARCANE_URL="${ARCANE_URL%/api}"
-[[ -n $ARCANE_URL ]] || die "no server URL (set ARCANE_URL or 'arcane config set server-url …')"
-[[ -n ${ARCANE_TOKEN:-}${ARCANE_API_KEY} ]] || die "no API key (set ARCANE_API_KEY or 'arcane config set api-key …')"
+[[ -n $ARCANE_URL ]] || die "no server URL (set ARCANE_URL or '$ARCANE_CLI config set server-url …')"
+[[ -n ${ARCANE_TOKEN:-}${ARCANE_API_KEY} ]] || die "no API key (set ARCANE_API_KEY or '$ARCANE_CLI config set api-key …')"
 
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 CANDS="$TMP/candidates.tsv"; RESULTS="$TMP/results.tsv"; : >"$CANDS"; : >"$RESULTS"
 
 # Lower-case every JSON key (Arcane/Docker mix camelCase and PascalCase) and
 # strip the {success,data,pagination} envelope so jq filters below stay simple.
+# shellcheck disable=2089
 JQ_NORM='
 def lc: walk(if type=="object" then with_entries(.key |= ascii_downcase) else . end);
 lc
@@ -86,6 +94,7 @@ lc
   then .data else . end
 | if type=="object" and has("items") then .items else . end'
 
+# shellcheck disable=2090
 export ARCANE_URL ARCANE_API_KEY AUTH_HEADER JQ_NORM DEBUG_DIR TMP POLL SCAN_TIMEOUT PATCH_TIMEOUT
 export ARCANE_TOKEN="${ARCANE_TOKEN:-}"
 
@@ -98,13 +107,17 @@ dbg() {
 # arcane CLI → normalized JSON
 acli_json() {
   local out rc
-  out=$(arcane --output json --no-color "$@" 2>"$TMP/acli.err"); rc=$?
+  out=$("$ARCANE_CLI" --output json --no-color --yes "$@" 2>"$TMP/acli.err"); rc=$?
   dbg "cli $*" "$out"
   if ((rc)); then cat "$TMP/acli.err" >&2; return "$rc"; fi
-  jq -c "$JQ_NORM" <<<"$out" 2>/dev/null || { echo "non-JSON from 'arcane $*'" >&2; return 1; }
+  jq -c "$JQ_NORM" <<<"$out" 2>/dev/null || { echo "non-JSON from '$ARCANE_CLI $*'" >&2; return 1; }
 }
 
-# raw REST (for things the CLI doesn't expose, e.g. image patching)
+# plain CLI call (text output), non-interactive
+cli() { "$ARCANE_CLI" --no-color --yes "$@"; }
+
+# raw REST (for things the CLI doesn't expose, e.g. image patching).
+# API_SCOPE is "agents" or "environments" depending on the server version (probed below).
 api() {
   local method=$1 path=$2 body=${3:-} resp code
   local -a h=(-H "Accept: application/json")
@@ -118,22 +131,24 @@ api() {
   jq -c "$JQ_NORM" <<<"${resp:-null}" 2>/dev/null || printf '%s\n' "$resp"
 }
 
-image_id() { acli_json --env "$1" images get "$2" 2>/dev/null | jq -r '.id // empty'; }
+image_id() { acli_json --agent "$1" images get "$2" 2>/dev/null | jq -r '.id // empty'; }
 
+# shellcheck disable=2329
 wait_scan() {  # env ref
   local end=$((SECONDS + SCAN_TIMEOUT)) st
   while ((SECONDS < end)); do
-    st=$(acli_json --env "$1" vulnerabilities image "$2" --summary 2>/dev/null | jq -r '(.status // "") | ascii_downcase')
+    st=$(acli_json --agent "$1" images vulnerabilities image "$2" --summary 2>/dev/null | jq -r '(.status // "") | ascii_downcase')
     case $st in completed|complete|success|succeeded|done) return 0 ;; failed|error) return 1 ;; esac
     sleep "$POLL"
   done
   return 1
 }
 
+# shellcheck disable=2329
 wait_patch() {  # env patch-id ref → prints final record
   local end=$((SECONDS + PATCH_TIMEOUT)) rec st
   while ((SECONDS < end)); do
-    rec=$(api GET "/environments/$1/images/patches?limit=50" 2>/dev/null | jq -c --arg id "$2" --arg ref "$3" '
+    rec=$(api GET "/$API_SCOPE/$1/images/patches?limit=50" 2>/dev/null | jq -c --arg id "$2" --arg ref "$3" '
       (if type=="array" then . else [] end) as $l
       | ( ($l | map(select($id != "" and ((.id|tostring) == $id))) | first)
           // ($l | map(select(any(..; type=="string" and . == $ref))) | first) ) // {}')
@@ -147,7 +162,14 @@ wait_patch() {  # env patch-id ref → prints final record
   done
   echo '{"status":"timeout"}'; return 1
 }
-export -f dbg acli_json api image_id wait_scan wait_patch
+export -f dbg acli_json cli api image_id wait_scan wait_patch
+
+# HTTP status only (for probing)
+api_status() {
+  local -a h=()
+  if [[ -n $ARCANE_TOKEN ]]; then h=(-H "Authorization: Bearer $ARCANE_TOKEN"); else h=(-H "$AUTH_HEADER: $ARCANE_API_KEY"); fi
+  curl -s -o /dev/null -m 30 -w '%{http_code}' "${h[@]}" "$ARCANE_URL/api$1"
+}
 
 # Run a command (or exported function) behind a gum spinner; output → $SPIN_OUT
 SPIN_OUT=""
@@ -162,31 +184,47 @@ spin() {
 record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$RESULTS"; }  # status env target detail
 
 # ── 1. discover ─────────────────────────────────────────────────────────────
-envs=$(acli_json environments list --all) || die "could not list environments (is the arcane CLI configured?)"
-mapfile -t ENVS < <(jq -r '.[] | select(.enabled != false) | [(.id|tostring), (.name // (.id|tostring))] | @tsv' <<<"$envs")
-((${#ENVS[@]})) || die "no environments found"
+envs=$(acli_json agents list --all 2>/dev/null || acli_json agents list) \
+  || die "could not list agents (check '$ARCANE_CLI doctor')"
+mapfile -t ENVS < <(jq -r '(if type=="array" then . else [] end)[] | select(.enabled != false)
+                           | [(.id|tostring), (.name // .hostname // (.id|tostring))] | @tsv' <<<"$envs")
+((${#ENVS[@]})) || die "no agents found"
+
+# Which REST prefix does this server use for per-agent routes? (only needed for patching)
+API_SCOPE=""
+for s in agents environments; do
+  code=$(api_status "/$s/${ENVS[0]%%$'\t'*}/images/patches?limit=1")
+  case $code in
+    2??) API_SCOPE=$s; break ;;
+    401|403) die "Arcane rejected the API key (HTTP $code, header '$AUTH_HEADER'). Set ARCANE_API_KEY / ARCANE_AUTH_HEADER." ;;
+  esac
+done
+[[ -n $API_SCOPE ]] || warn "couldn't find Arcane's image-patch API — patched images will be reported, not patched (try --debug)"
+export API_SCOPE
 
 discover_env() {
   local eid=$1 en=$2 cl ul pl
   if ((REFRESH)); then
-    spin "[$en] checking registries for updates…" api POST "/environments/$eid/image-updates/check-all" '{}' \
+    spin "[$en] checking registries for updates…" cli --agent "$eid" images updates check --all \
       || warn "[$en] registry re-check failed, using cached update info"
   fi
-  spin "[$en] reading containers…" acli_json --env "$eid" containers list --all \
-    || { record fail "$en" "(environment)" "could not list containers: ${SPIN_OUT:0:200}"; return; }
+  spin "[$en] reading containers…" acli_json --agent "$eid" containers list --all \
+    || { record fail "$en" "(agent)" "could not list containers: ${SPIN_OUT:0:200}"; return; }
   cl=$SPIN_OUT
-  ul=$(acli_json --env "$eid" containers updates --all 2>/dev/null) || ul='[]'
-  pl=$(acli_json --env "$eid" projects list --all 2>/dev/null)      || pl='[]'
+  ul=$(acli_json --agent "$eid" containers updates --all 2>/dev/null) || ul='[]'
+  pl=$(acli_json --agent "$eid" projects list --all 2>/dev/null)      || pl='[]'
 
-  # columns: env_id env_name kind image upstream info containers(id|name|project_id;…)
+  # columns: agent_id agent_name kind image upstream info containers(id|name|project_id|service;…)
   # (no empty fields: bash `read` collapses consecutive tabs)
+  # shellcheck disable=2016
   local common='
     ($pl | if type=="array" then . else [] end | map({key: (.name // ""), value: (.id|tostring)}) | from_entries) as $pid
     | def cname: (((.names // [.name // .id]) | if type=="array" then .[0] else . end) // "" | tostring | ltrimstr("/"));
       def proj:  (((.labels // {})["com.docker.compose.project"])
                   // (if (.projectname|type)=="string" then .projectname else null end)
                   // (if (.project|type)=="string" then .project else "" end));
-      def cref:  "\(.id)|\(cname)|\($pid[proj] // "")";'
+      def svc:   (((.labels // {})["com.docker.compose.service"]) // .servicename // .service // "" | tostring);
+      def cref:  "\(.id)|\(cname)|\($pid[proj] // "")|\(svc)";'
 
   # regular images with an update (not blocked by cool-down)
   jq -r --argjson pl "$pl" --arg sfx "-$PATCH_SUFFIX" --arg eid "$eid" --arg en "$en" "$common"'
@@ -205,7 +243,7 @@ discover_env() {
   while IFS=$'\t' read -r img conts; do
     [[ -n $img ]] || continue
     up=${img%-"$PATCH_SUFFIX"}
-    chk=$(api GET "/environments/$eid/image-updates/check?imageRef=$(jq -rn --arg r "$up" '$r|@uri')" 2>/dev/null) || chk='{}'
+    chk=$(acli_json --agent "$eid" images updates check "$up" 2>/dev/null) || chk='{}'
     case $(jq -r 'if .hasupdate == true then "yes" elif .hasupdate == false and ((.error // "") == "") then "no" else "unknown" end' <<<"$chk") in
       yes) row="upstream $(jq -r '((.currentversion // "") | if .=="" then "" else .+" → " end) + (.latestversion // ((.latestdigest // "new digest")[0:19]))' <<<"$chk")" ;;
       no)  record skip "$en" "$img" "patched; upstream already current"; continue ;;
@@ -243,7 +281,7 @@ summary() {
 }
 
 if ((${#ROWS[@]} == 0)); then
-  gum style --foreground 82 "Everything is up to date across ${#ENVS[@]} environment(s)."
+  gum style --foreground 82 "Everything is up to date across ${#ENVS[@]} agent(s)."
   summary; exit 0
 fi
 
@@ -285,22 +323,31 @@ fi
 num() { jq -r --arg k "$1" '(.[$k] // 0) | if type=="array" then length elif type=="number" then . else 0 end' 2>/dev/null || echo 0; }
 
 apply_regular() {  # eid en img inf conts
-  local eid=$1 en=$2 img=$3 inf=$4 conts=$5 c cid rest cname cproj res
-  local -A done_proj=(); local okn=0 errs=()
+  local eid=$1 en=$2 img=$3 inf=$4 conts=$5 c cid cname cproj csvc pid p
+  local -A svcs=(); local okn=0 errs=() _
   IFS=';' read -ra cs <<<"$conts"
   for c in "${cs[@]}"; do
-    cid=${c%%|*}; rest=${c#*|}; cname=${rest%%|*}; cproj=${rest#*|}
-    # one update per compose project is enough — Arcane recreates the service
-    if [[ -n $cproj ]]; then [[ -n ${done_proj[$cproj]:-} ]] && continue; done_proj[$cproj]=1; fi
-    if spin "[$en] updating $cname → $img…" arcane --env "$eid" --output json --no-color containers update "$cid"; then
-      res=$(jq -c "$JQ_NORM" <<<"$SPIN_OUT" 2>/dev/null || echo '{}')
-      if (($(num failed <<<"$res") > 0)); then errs+=("$cname: updater reported failure"); else okn=$((okn+1)); fi
+    IFS='|' read -r cid cname cproj csvc <<<"$c"
+    if [[ -n $cproj && -n $csvc ]]; then
+      [[ " ${svcs[$cproj]:-} " == *" $csvc "* ]] || svcs[$cproj]+="${svcs[$cproj]:+ }$csvc"
+    elif spin "[$en] updating $cname → $img…" cli --agent "$eid" containers update "$cid"; then
+      okn=$((okn+1))
     else
       errs+=("$cname: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)")
     fi
   done
+  # compose: upgrade only the services that use this image
+  for pid in "${!svcs[@]}"; do
+    p=$(pname "$eid" "$pid"); p=${p:-$pid}
+    # shellcheck disable=2086
+    if spin "[$en] upgrading $p (${svcs[$pid]})…" cli --agent "$eid" projects upgrade "$pid" ${svcs[$pid]}; then
+      okn=$((okn+1))
+    else
+      errs+=("$p: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)")
+    fi
+  done
   if ((${#errs[@]})); then record fail "$en" "$img" "$(IFS='; '; echo "${errs[*]}")"
-  else record ok "$en" "$img" "updated ($inf) — $okn container/project(s)"; fi
+  else record ok "$en" "$img" "updated ($inf) — $okn project/container(s)"; fi
 }
 
 projects_of() {  # conts → unique "pid" lines (non-empty)
@@ -315,7 +362,9 @@ redeploy_projects() {  # eid en img conts label
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
-    if spin "[$en] redeploying $p…" arcane --env "$eid" --no-color projects redeploy "$pid"; then names+=("$p")
+    if spin "[$en] redeploying $p…" cli --agent "$eid" projects redeploy "$pid"; then names+=("$p")
+    # redeploy also tries to pull; a local-only -patched tag can make that fail → plain up
+    elif spin "[$en] redeploy failed, trying 'up' for $p…" cli --agent "$eid" projects up "$pid"; then names+=("$p (via up)")
     else bad+=("$p"); fi
   done < <(projects_of "$conts")
   local sa; sa=$(standalone_of "$conts" | paste -sd' ' -)
@@ -329,7 +378,8 @@ unpatch_projects() {  # eid en img up conts → rewrite compose image: …-patch
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
-    cc=$(api GET "/environments/$eid/projects/$pid" 2>/dev/null | jq -r '.composecontent // empty')
+    cc=$(acli_json --agent "$eid" projects get "$pid" 2>/dev/null | jq -r '.composecontent // empty')
+    [[ -n $cc || -z $API_SCOPE ]] || cc=$(api GET "/$API_SCOPE/$eid/projects/$pid" 2>/dev/null | jq -r '.composecontent // empty')
     if [[ -z $cc ]]; then record fail "$en" "$p" "fallback: couldn't read compose file — remove -$PATCH_SUFFIX by hand"; continue; fi
     f="$TMP/compose.$pid.yaml"
     if ! awk -v from="$img" -v to="$up" '
@@ -342,10 +392,10 @@ unpatch_projects() {  # eid en img up conts → rewrite compose image: …-patch
         { print } END { exit(n ? 0 : 3) }' <<<"$cc" >"$f"; then
       record fail "$en" "$p" "fallback: '$img' not found in main compose file (include/env var?) — edit by hand"; continue
     fi
-    if ! spin "[$en] $p: switching to $up…" arcane --env "$eid" --no-color projects update "$pid" --file "$f"; then
+    if ! spin "[$en] $p: switching to $up…" cli --agent "$eid" projects update "$pid" --file "$f"; then
       record fail "$en" "$p" "fallback: compose update failed: $(tail -n1 <<<"$SPIN_OUT")"; continue
     fi
-    if spin "[$en] redeploying $p…" arcane --env "$eid" --no-color projects redeploy "$pid"; then
+    if spin "[$en] redeploying $p…" cli --agent "$eid" projects redeploy "$pid"; then
       record warn "$en" "$p" "patch failed → now running UNPATCHED $up (compose edited)"; any=1
     else
       record fail "$en" "$p" "fallback: compose switched to $up but redeploy failed"
@@ -356,20 +406,21 @@ unpatch_projects() {  # eid en img up conts → rewrite compose image: …-patch
 
 apply_patched() {  # eid en img up inf conts
   local eid=$1 en=$2 img=$3 up=$4 inf=$5 conts=$6 pre_up new_up pre_p post_p resp patch_id rec err
+  if [[ -z $API_SCOPE ]]; then record fail "$en" "$img" "upstream has an update, but the patch API wasn't found — patch by hand"; return; fi
   pre_up=$(image_id "$eid" "$up")
-  if ! spin "[$en] pulling $up…" arcane --env "$eid" --no-color images pull "$up"; then
+  if ! spin "[$en] pulling $up…" cli --agent "$eid" images pull "$up"; then
     record fail "$en" "$img" "pull of $up failed: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)"; return
   fi
   new_up=$(image_id "$eid" "$up")
   [[ -n $new_up ]] || { record fail "$en" "$img" "pulled $up but can't find it in Arcane"; return; }
   if [[ $new_up == "$pre_up" ]]; then record skip "$en" "$img" "pulled $up: no new upstream image"; return; fi
 
-  spin "[$en] scanning $up…" bash -c 'arcane --env "$0" --no-color vulnerabilities scan "$1" >/dev/null 2>&1; wait_scan "$0" "$1"' "$eid" "$up" \
+  spin "[$en] scanning $up…" bash -c 'cli --agent "$0" images vulnerabilities scan "$1" >/dev/null 2>&1; wait_scan "$0" "$1"' "$eid" "$up" \
     || warn "[$en] scan of $up didn't complete cleanly; patching all outdated OS packages instead"
 
   pre_p=$(image_id "$eid" "$img")
-  resp=$(api POST "/environments/$eid/images/$new_up/patch" '{}' 2>"$TMP/patch.err") \
-    || resp=$(api POST "/environments/$eid/images/$new_up/patch" '{"mode":"update-all"}' 2>"$TMP/patch.err")
+  resp=$(api POST "/$API_SCOPE/$eid/images/$new_up/patch" '{}' 2>"$TMP/patch.err") \
+    || resp=$(api POST "/$API_SCOPE/$eid/images/$new_up/patch" '{"mode":"update-all"}' 2>"$TMP/patch.err")
   if [[ -z $resp ]]; then err=$(<"$TMP/patch.err")
   else
     patch_id=$(jq -r '.id // .patch.id // empty' <<<"$resp" 2>/dev/null)
@@ -405,7 +456,7 @@ for pass in regular patched self; do
     IFS=$'\t' read -r eid en kind img up inf conts <<<"${ROWS[i]}"
     if is_arcane "$img"; then [[ $pass == self ]] || continue
     else [[ $pass == "$kind" ]] || continue; fi
-    [[ -n ${PROJ_CACHE[$eid]:-} ]] || PROJ_CACHE[$eid]=$(acli_json --env "$eid" projects list --all 2>/dev/null || echo '[]')
+    [[ -n ${PROJ_CACHE[$eid]:-} ]] || PROJ_CACHE[$eid]=$(acli_json --agent "$eid" projects list --all 2>/dev/null || echo '[]')
     [[ $pass == self ]] && warn "Updating Arcane itself ($img) — the connection may drop; check the UI afterwards."
     case $kind in
       regular) apply_regular "$eid" "$en" "$img" "$inf" "$conts" ;;
