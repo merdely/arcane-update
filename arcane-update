@@ -283,6 +283,21 @@ discover_env() {
   ul=$(acli_json --agent "$eid" containers updates --all 2>/dev/null) || ul='[]'
   pl=$(acli_json --agent "$eid" projects list --all 2>/dev/null)      || pl='[]'
 
+  # Once a pull or patch moves a container's tag to a newer image, Docker lists that container
+  # by its old image *ID* (sha256:…). Recover the ref it was created from, or a patched
+  # container looks unpatched and an outdated one shows up as a bare digest.
+  local fix='{}' id ref
+  while read -r id; do
+    [[ -n $id ]] || continue
+    ref=$(acli_json --agent "$eid" containers get "$id" 2>/dev/null | jq -r '.image // empty' 2>/dev/null)
+    [[ -n $ref && ! $ref =~ ^(sha256:)?[0-9a-f]{64}$ ]] && fix=$(jq -c --arg i "$id" --arg r "$ref" '.[$i] = $r' <<<"$fix")
+  done < <(jq -r 'if type=="array" then .[] else empty end
+                  | select((.image // "") | test("^(sha256:)?[0-9a-f]{64}$")) | .id' <<<"$cl"$'\n'"$ul" 2>/dev/null | sort -u)
+  if [[ $fix != '{}' ]]; then
+    cl=$(jq -c --argjson f "$fix" 'if type=="array" then map(.image = ($f[.id] // .image)) else . end' <<<"$cl")
+    ul=$(jq -c --argjson f "$fix" 'if type=="array" then map(.image = ($f[.id] // .image)) else . end' <<<"$ul")
+  fi
+
   # columns: agent_id agent_name kind image upstream info containers(id|name|project_id|service;…)
   # (no empty fields: bash `read` collapses consecutive tabs)
   # shellcheck disable=2016
