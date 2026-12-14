@@ -12,6 +12,10 @@ version, not ignored), the script:
 2. switches the project's compose `image:` line to the `-patched` tag, and
 3. deploys the project (`projects up`, falling back to `redeploy`).
 
+Deploys are queued: each project is deployed once, after all of its images have
+been handled, even when several of them changed. Afterwards the script checks
+that every updated container runs its new image (force-recreating once if not).
+
 If the new image has nothing fixable, the service is updated normally. If an
 already-patched image's new upstream has nothing fixable, its compose file is
 switched back to the plain upstream tag. If the patch fails, the service is

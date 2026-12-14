@@ -522,50 +522,74 @@ upgrade_conts() {  # eid en img conts
   UP_OK=$okn UP_ERRS=$(IFS=';'; echo "${errs[*]}")
 }
 
-# Deploy a project, then let the running containers decide whether it worked: Arcane can
+# ── deploy queue ─────────────────────────────────────────────────────────────
+# Compose edits and rebuilt -patched images don't deploy right away: each one is queued for
+# its project, and every queued project is deployed once at the end of a pass, however many
+# of its images changed. Afterwards the running containers decide what worked: Arcane can
 # report a failed deploy although every service was recreated (e.g. a one-shot helper that
-# exits 0), and can report success while compose kept the old container.
-# first=up: only recreates what changed, doesn't pull (for compose edits); first=redeploy:
-# pull + recreate. The other action is the fallback. Sets DV_NOTE (warning) / DV_ERR.
-deploy_and_verify() {  # eid en pid label conts expected-image-id first-action
-  local eid=$1 en=$2 pid=$3 p=$4 conts=$5 want=$6 a1=$7 a2 err="" down
-  DV_NOTE="" DV_ERR=""
-  if [[ $a1 == up ]]; then a2=redeploy; else a2=up; fi
-  if ! spin "[$en] $p: $a1…" cli --agent "$eid" projects "$a1" "$pid"; then
-    err=$(grep -v '^[[:space:]]*$' <<<"$SPIN_OUT" | tail -n1 | sed 's/^[[:space:]]*//' | cut -c1-160)
-    if spin "[$en] $p: $a1 failed, trying $a2…" cli --agent "$eid" projects "$a2" "$pid"; then err=""
-    else err=$(grep -v '^[[:space:]]*$' <<<"$SPIN_OUT" | tail -n1 | sed 's/^[[:space:]]*//' | cut -c1-160); fi
-  fi
-  if [[ -z $want ]]; then
-    [[ -z $err ]] && return 0
-    DV_ERR="deploy failed: $err"; return 1
-  fi
-  if ! ensure_running "$eid" "$en" "$pid" "$p" "$conts" "$want"; then
-    DV_ERR="${err:+deploy failed: $err; }$ENSURE_ERR"; return 1
-  fi
-  [[ -z $err ]] && return 0
-  down=$(down_conts "$eid" "$(conts_in "$conts" "$pid")" | paste -sd' ' -)
-  if [[ -n $down ]]; then DV_ERR="deploy failed: $err; not running: $down"; return 1; fi
-  DV_NOTE="Arcane reported '$err', but the updated containers are running the new image"
-  return 0
+# exits 0), and can report success while compose kept an old container.
+declare -a DQ_KEYS=()
+declare -A DQ_ACT=() DQ_ITEMS=()
+US=$'\x1f'  # item field separator (not whitespace, so empty fields survive `read`)
+
+# action: up (recreate what changed, no pull) or redeploy (pull + recreate); a project gets
+# redeploy if any of its items asked for it. want = image ID the item's containers must run
+# ("" = don't check). Records "okst en img oklabel" or "fail en img failprefix…" later.
+queue_deploy() {  # eid en pid label img want conts action okst oklabel failprefix
+  local k="$1|$3"
+  [[ -n ${DQ_ACT[$k]:-} ]] || { DQ_KEYS+=("$k"); DQ_ACT[$k]=up; }
+  [[ $8 == redeploy ]] && DQ_ACT[$k]=redeploy
+  DQ_ITEMS[$k]+="$2$US$4$US$5$US$6$US$7$US$9$US${10}$US${11}"$'\n'
+  info "[$2] $4: deploy queued ($5)"
 }
 
-# After a deploy, make sure the project's containers in CONTS really run image EXPECTED.
-# Compose skips containers it thinks are unchanged, so force-recreate once if needed.
-ensure_running() {  # eid en pid label conts expected-image-id → sets ENSURE_ERR
-  local eid=$1 en=$2 pid=$3 p=$4 c st
-  ENSURE_ERR=""
-  [[ -n $6 ]] || return 0
-  c=$(conts_in "$5" "$pid")
-  st=$(stale_conts "$eid" "$c" "$6" | paste -sd' ' -)
-  [[ -z $st ]] && return 0
-  if [[ -n $API_SCOPE ]]; then
-    warn "[$en] $p: $st still on the old image after deploy; force-recreating"
-    spin "[$en] $p: force-recreating…" api POST "/$API_SCOPE/$eid/projects/$pid/deploy?action=up" '{"forceRecreate":true,"pullPolicy":"never"}'
-    st=$(stale_conts "$eid" "$c" "$6" | paste -sd' ' -)
-    [[ -z $st ]] && return 0
-  fi
-  ENSURE_ERR="still running the old image: $st"; return 1
+dq_err() { grep -v '^[[:space:]]*$' <<<"$SPIN_OUT" | tail -n1 | sed 's/^[[:space:]]*//' | cut -c1-160; }
+
+flush_deploys() {
+  local k eid pid en p a1 a2 err n i stale any line okst oklabel failp img want conts down
+  local -a items st
+  for k in "${DQ_KEYS[@]}"; do
+    eid=${k%%|*} pid=${k#*|}
+    mapfile -t items < <(printf '%s' "${DQ_ITEMS[$k]}")
+    IFS=$US read -r en p _ <<<"${items[0]}"
+    n=${#items[@]}; a1=${DQ_ACT[$k]}; err=""
+    if [[ $a1 == up ]]; then a2=redeploy; else a2=up; fi
+    if ! spin "[$en] $p: $a1 ($n image(s))…" cli --agent "$eid" projects "$a1" "$pid"; then
+      err=$(dq_err)
+      # redeploy also pulls; a local-only -patched tag can make that fail, so try the other action
+      if spin "[$en] $p: $a1 failed, trying $a2…" cli --agent "$eid" projects "$a2" "$pid"; then err=""; else err=$(dq_err); fi
+    fi
+    # which items' containers aren't on their new image yet?
+    st=(); any=0
+    for i in "${!items[@]}"; do
+      IFS=$US read -r _ _ img want conts _ <<<"${items[i]}"
+      st[i]=$(stale_conts "$eid" "$conts" "$want" | paste -sd' ' -); [[ -n ${st[i]} ]] && any=1
+    done
+    if ((any)) && [[ -n $API_SCOPE ]]; then
+      warn "[$en] $p: $(printf '%s ' "${st[@]}")still on the old image after deploy; force-recreating"
+      spin "[$en] $p: force-recreating…" api POST "/$API_SCOPE/$eid/projects/$pid/deploy?action=up" '{"forceRecreate":true,"pullPolicy":"never"}'
+      for i in "${!items[@]}"; do
+        IFS=$US read -r _ _ img want conts _ <<<"${items[i]}"
+        st[i]=$(stale_conts "$eid" "$conts" "$want" | paste -sd' ' -)
+      done
+    fi
+    any=0
+    for i in "${!items[@]}"; do
+      IFS=$US read -r _ _ img want conts okst oklabel failp <<<"${items[i]}"
+      if [[ -n ${st[i]} ]]; then
+        record fail "$en" "$img" "$failp${err:+deploy failed: $err; }still running the old image: ${st[i]}"; continue
+      fi
+      if [[ -n $err ]]; then
+        down=""; [[ -n $want ]] && down=$(down_conts "$eid" "$conts" | paste -sd' ' -)
+        if [[ -z $want || -n $down ]]; then
+          record fail "$en" "$img" "${failp}deploy failed: $err${down:+; not running: $down}"; continue
+        fi
+      fi
+      record "$okst" "$en" "$img" "$oklabel"; any=1
+    done
+    ((any)) && [[ -n $err ]] && record warn "$en" "$p" "Arcane reported '$err' on deploy, but the updated containers are running their new images"
+  done
+  DQ_KEYS=(); DQ_ACT=(); DQ_ITEMS=()
 }
 
 # Rewrite every `image:` line in a project's main compose file that refers to FROM:
@@ -610,13 +634,13 @@ retarget_compose() {  # eid pid from mode
   fi
 }
 
-# Switch every project in CONTS from IMG to its -patched / plain upstream tag and deploy.
+# Switch every project in CONTS from IMG to its -patched / plain upstream tag and queue a deploy.
 # Projects that can't be switched are left to the caller via SWITCH_FAILED (a conts list).
 switch_projects() {  # eid en img mode conts label [status-if-ok]
-  local eid=$1 en=$2 img=$3 mode=$4 conts=$5 label=$6 st=${7:-ok} pid p done_=() bad=() want
+  local eid=$1 en=$2 img=$3 mode=$4 conts=$5 label=$6 st=${7:-ok} pid p want to
   SWITCH_FAILED=""
-  if [[ $mode == patch ]]; then want=$(image_id "$eid" "$(patched_ref_of "$img")")
-  else want=$(image_id "$eid" "${img%-"$PATCH_SUFFIX"}"); fi
+  if [[ $mode == patch ]]; then want=$(image_id "$eid" "$(patched_ref_of "$img")") to="-$PATCH_SUFFIX"
+  else want=$(image_id "$eid" "${img%-"$PATCH_SUFFIX"}") to=upstream; fi
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
@@ -624,14 +648,9 @@ switch_projects() {  # eid en img mode conts label [status-if-ok]
       record warn "$en" "$p" "$img: couldn't switch compose ($mode): $RT_ERR"
       SWITCH_FAILED+="${SWITCH_FAILED:+;}$(conts_in "$conts" "$pid")"; continue
     fi
-    if deploy_and_verify "$eid" "$en" "$pid" "$p" "$conts" "$want" up; then
-      done_+=("$p"); [[ -n $DV_NOTE ]] && record warn "$en" "$p" "$img: $DV_NOTE"
-    else
-      bad+=("$p"); record fail "$en" "$p" "$img: compose switched ($mode), but $DV_ERR"
-    fi
+    queue_deploy "$eid" "$en" "$pid" "$p" "$img" "$want" "$(conts_in "$conts" "$pid")" up \
+      "$st" "$label; compose → $to, deployed $p" "$p: compose switched ($mode), but "
   done < <(projects_of "$conts")
-  ((${#done_[@]})) && record "$st" "$en" "$img" "$label; compose → $([[ $mode == patch ]] && echo "-$PATCH_SUFFIX" || echo upstream), deployed: ${done_[*]}"
-  ((${#bad[@]} == 0))
 }
 
 # The scan's count of vulns Copacetic can fix — the same rule as Arcane's fixableCount
@@ -734,20 +753,17 @@ apply_regular() {  # eid en img inf conts
 }
 
 redeploy_projects() {  # eid en img conts label  (img = the -patched ref the containers should run)
-  local eid=$1 en=$2 img=$3 conts=$4 label=$5 pid p names=() bad=() want
+  local eid=$1 en=$2 img=$3 conts=$4 label=$5 pid p want sa
   want=$(image_id "$eid" "$img")
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
-    # redeploy also tries to pull; a local-only -patched tag can make that fail → plain up
-    if deploy_and_verify "$eid" "$en" "$pid" "$p" "$conts" "$want" redeploy; then
-      names+=("$p"); [[ -n $DV_NOTE ]] && record warn "$en" "$p" "$img: $DV_NOTE"
-    else bad+=("$p: $DV_ERR"); fi
+    queue_deploy "$eid" "$en" "$pid" "$p" "$img" "$want" "$(conts_in "$conts" "$pid")" redeploy \
+      ok "$label; redeployed $p" "$label; redeploy of $p failed: "
   done < <(projects_of "$conts")
-  local sa; sa=$(standalone_of "$conts" | paste -sd' ' -)
+  sa=$(standalone_of "$conts" | paste -sd' ' -)
   [[ -n $sa ]] && record warn "$en" "$img" "standalone container(s) not redeployed, do by hand: $sa"
-  if ((${#bad[@]})); then record fail "$en" "$img" "$label; redeploy FAILED for: $(IFS=';'; echo "${bad[*]}")"; return 1; fi
-  record ok "$en" "$img" "$label; redeployed: ${names[*]:-none}"
+  return 0
 }
 
 apply_patched() {  # eid en img up inf conts
@@ -816,6 +832,8 @@ for pass in regular patched self; do
       patched) apply_patched "$eid" "$en" "$img" "$up" "$inf" "$conts" ;;
     esac
   done
+  # one deploy per project with queued changes; regular + patched changes share it
+  [[ $pass == regular ]] || flush_deploys
 done
 
 summary
