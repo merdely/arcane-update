@@ -248,7 +248,16 @@ export API_SCOPE
 # "name<TAB>image-id" for every container on the agent
 container_images() {
   acli_json --agent "$1" containers list --all 2>/dev/null | jq -r '(if type=="array" then . else [] end)[]
-    | [((.names // [.name // ""]) | if type=="array" then .[0] else . end | tostring | ltrimstr("/")), (.imageid // "")] | @tsv'
+    | [((.names // [.name // ""]) | if type=="array" then .[0] else . end | tostring | ltrimstr("/")), (.imageid // ""),
+       ((.state // "") | ascii_downcase)] | @tsv'
+}
+
+# names of containers in CONTS that exist but aren't running
+down_conts() {  # eid conts
+  [[ -n $2 ]] || return 0
+  awk -F'\t' -v want="$(tr ';' '\n' <<<"$2" | awk -F'|' 'NF { print $2 }' | paste -sd'|' -)" '
+    BEGIN { n = split(want, w, "|"); for (i = 1; i <= n; i++) W[w[i]] = 1 }
+    ($1 in W) && $3 != "" && $3 != "running" { print $1 }' <<<"$(container_images "$1")"
 }
 
 # names of containers in CONTS that exist but don't run image ID EXPECTED
@@ -469,6 +478,20 @@ patched_ref_of() {
   if [[ ${1##*/} == *:* ]]; then echo "$1-$PATCH_SUFFIX"; else echo "$1:latest-$PATCH_SUFFIX"; fi
 }
 
+# Arcane's updater (projects upgrade / containers update), JSON output so a failure can be
+# explained: the CLI itself only says "updater failed for N resources".
+# shellcheck disable=2329
+ucli() { "$ARCANE_CLI" --output json --no-color --yes "$@"; }
+export -f ucli
+updater_err() {  # SPIN_OUT of a failed ucli run → one-line reason
+  local j msg
+  j=$(awk '/^[{[]/ { f = 1 } f { print } /^[}\]]/ { if (f) exit }' <<<"$SPIN_OUT")
+  msg=$(jq -r '[.. | objects | select(has("resourceType") and ((.error // "") != "" or .status == "failed"))
+               | "\(.resourceName // .resourceId): \(.error // .status)"] | join("; ")' <<<"$j" 2>/dev/null)
+  [[ -n $msg ]] || msg=$(grep -v '^[[:space:]]*$' <<<"$SPIN_OUT" | tail -n1)
+  msg=${msg#"${msg%%[![:space:]]*}"}; echo "${msg:0:200}"
+}
+
 # Update containers/services using IMG the normal way (Arcane pulls + recreates).
 # Sets UP_OK (count) and UP_ERRS instead of recording, so callers can label the result.
 upgrade_conts() {  # eid en img conts
@@ -480,30 +503,51 @@ upgrade_conts() {  # eid en img conts
     [[ -n $cid ]] || continue
     if [[ -n $cproj && -n $csvc ]]; then
       [[ " ${svcs[$cproj]:-} " == *" $csvc "* ]] || svcs[$cproj]+="${svcs[$cproj]:+ }$csvc"
-    elif spin "[$en] updating $cname → $img…" cli --agent "$eid" containers update "$cid"; then
+    elif spin "[$en] updating $cname → $img…" ucli --agent "$eid" containers update "$cid"; then
       okn=$((okn+1))
     else
-      errs+=("$cname: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)")
+      errs+=("$cname: $(updater_err)")
     fi
   done
   # compose: upgrade only the services that use this image
   for pid in "${!svcs[@]}"; do
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
     # shellcheck disable=2086
-    if spin "[$en] upgrading $p (${svcs[$pid]})…" cli --agent "$eid" projects upgrade "$pid" ${svcs[$pid]}; then
+    if spin "[$en] upgrading $p (${svcs[$pid]})…" ucli --agent "$eid" projects upgrade "$pid" ${svcs[$pid]}; then
       okn=$((okn+1))
     else
-      errs+=("$p: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)")
+      errs+=("$p: $(updater_err)")
     fi
   done
   UP_OK=$okn UP_ERRS=$(IFS=';'; echo "${errs[*]}")
 }
 
-# Bring a project up after its compose file changed. `up` only recreates what changed and
-# doesn't pull (the -patched tag is local-only); `redeploy` (pulls everything) is the fallback.
-deploy_project() {  # eid en pid label
-  spin "[$2] $4: deploying…" cli --agent "$1" projects up "$3" \
-    || spin "[$2] $4: 'up' failed, trying redeploy…" cli --agent "$1" projects redeploy "$3"
+# Deploy a project, then let the running containers decide whether it worked: Arcane can
+# report a failed deploy although every service was recreated (e.g. a one-shot helper that
+# exits 0), and can report success while compose kept the old container.
+# first=up: only recreates what changed, doesn't pull (for compose edits); first=redeploy:
+# pull + recreate. The other action is the fallback. Sets DV_NOTE (warning) / DV_ERR.
+deploy_and_verify() {  # eid en pid label conts expected-image-id first-action
+  local eid=$1 en=$2 pid=$3 p=$4 conts=$5 want=$6 a1=$7 a2 err="" down
+  DV_NOTE="" DV_ERR=""
+  if [[ $a1 == up ]]; then a2=redeploy; else a2=up; fi
+  if ! spin "[$en] $p: $a1…" cli --agent "$eid" projects "$a1" "$pid"; then
+    err=$(grep -v '^[[:space:]]*$' <<<"$SPIN_OUT" | tail -n1 | sed 's/^[[:space:]]*//' | cut -c1-160)
+    if spin "[$en] $p: $a1 failed, trying $a2…" cli --agent "$eid" projects "$a2" "$pid"; then err=""
+    else err=$(grep -v '^[[:space:]]*$' <<<"$SPIN_OUT" | tail -n1 | sed 's/^[[:space:]]*//' | cut -c1-160); fi
+  fi
+  if [[ -z $want ]]; then
+    [[ -z $err ]] && return 0
+    DV_ERR="deploy failed: $err"; return 1
+  fi
+  if ! ensure_running "$eid" "$en" "$pid" "$p" "$conts" "$want"; then
+    DV_ERR="${err:+deploy failed: $err; }$ENSURE_ERR"; return 1
+  fi
+  [[ -z $err ]] && return 0
+  down=$(down_conts "$eid" "$(conts_in "$conts" "$pid")" | paste -sd' ' -)
+  if [[ -n $down ]]; then DV_ERR="deploy failed: $err; not running: $down"; return 1; fi
+  DV_NOTE="Arcane reported '$err', but the updated containers are running the new image"
+  return 0
 }
 
 # After a deploy, make sure the project's containers in CONTS really run image EXPECTED.
@@ -521,7 +565,7 @@ ensure_running() {  # eid en pid label conts expected-image-id → sets ENSURE_E
     st=$(stale_conts "$eid" "$c" "$6" | paste -sd' ' -)
     [[ -z $st ]] && return 0
   fi
-  ENSURE_ERR="deployed, but still running the old image: $st"; return 1
+  ENSURE_ERR="still running the old image: $st"; return 1
 }
 
 # Rewrite every `image:` line in a project's main compose file that refers to FROM:
@@ -555,7 +599,10 @@ retarget_compose() {  # eid pid from mode
       }
     }
     { print } END { exit(n ? 0 : 3) }' <<<"$cc" >"$f"; rc=$?
-  if ((rc == 3)); then RT_ERR="'$from' not found in the main compose file (include/env var?)"; return 3; fi
+  if ((rc == 3)); then
+    RT_ERR="'$from' not in the main compose file; its image: lines are: $(sed -nE 's/^[[:space:]]*image:[[:space:]]*//p' <<<"$cc" | paste -sd',' - | cut -c1-200)"
+    return 3
+  fi
   ((rc == 0)) || { RT_ERR="couldn't rewrite compose file"; return 1; }
   cmp -s "$f" <(printf '%s\n' "$cc") && return 0
   if ! spin "saving compose file…" cli --agent "$eid" projects update "$pid" --file "$f"; then
@@ -574,14 +621,14 @@ switch_projects() {  # eid en img mode conts label [status-if-ok]
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
     if ! retarget_compose "$eid" "$pid" "$img" "$mode"; then
-      record warn "$en" "$p" "couldn't switch compose ($mode): $RT_ERR"
+      record warn "$en" "$p" "$img: couldn't switch compose ($mode): $RT_ERR"
       SWITCH_FAILED+="${SWITCH_FAILED:+;}$(conts_in "$conts" "$pid")"; continue
     fi
-    if ! deploy_project "$eid" "$en" "$pid" "$p"; then
-      bad+=("$p"); record fail "$en" "$p" "compose switched ($mode) but deploy failed: $(tail -n1 <<<"$SPIN_OUT" | cut -c1-160)"
-    elif ! ensure_running "$eid" "$en" "$pid" "$p" "$conts" "$want"; then
-      bad+=("$p"); record fail "$en" "$p" "compose switched ($mode): $ENSURE_ERR"
-    else done_+=("$p"); fi
+    if deploy_and_verify "$eid" "$en" "$pid" "$p" "$conts" "$want" up; then
+      done_+=("$p"); [[ -n $DV_NOTE ]] && record warn "$en" "$p" "$img: $DV_NOTE"
+    else
+      bad+=("$p"); record fail "$en" "$p" "$img: compose switched ($mode), but $DV_ERR"
+    fi
   done < <(projects_of "$conts")
   ((${#done_[@]})) && record "$st" "$en" "$img" "$label; compose → $([[ $mode == patch ]] && echo "-$PATCH_SUFFIX" || echo upstream), deployed: ${done_[*]}"
   ((${#bad[@]} == 0))
@@ -649,7 +696,7 @@ upgrade_and_record() {  # eid en img inf conts note [status-if-ok]
 }
 
 apply_regular() {  # eid en img inf conts
-  local eid=$1 en=$2 img=$3 inf=$4 conts=$5 pre new pref fx pc sa
+  local eid=$1 en=$2 img=$3 inf=${4% (will *} conts=$5 pre new pref fx pc sa
   pref=$(patched_ref_of "$img") || pref=""
   pc=$(projects_of "$conts")
   # Only compose services can be pointed at a -patched tag; everything else updates as before.
@@ -692,12 +739,10 @@ redeploy_projects() {  # eid en img conts label  (img = the -patched ref the con
   while read -r pid; do
     [[ -n $pid ]] || continue
     p=$(pname "$eid" "$pid"); p=${p:-$pid}
-    if spin "[$en] redeploying $p…" cli --agent "$eid" projects redeploy "$pid"; then :
     # redeploy also tries to pull; a local-only -patched tag can make that fail → plain up
-    elif spin "[$en] redeploy failed, trying 'up' for $p…" cli --agent "$eid" projects up "$pid"; then p+=" (via up)"
-    else bad+=("$p"); continue; fi
-    if ensure_running "$eid" "$en" "$pid" "$p" "$conts" "$want"; then names+=("$p")
-    else bad+=("$p: $ENSURE_ERR"); fi
+    if deploy_and_verify "$eid" "$en" "$pid" "$p" "$conts" "$want" redeploy; then
+      names+=("$p"); [[ -n $DV_NOTE ]] && record warn "$en" "$p" "$img: $DV_NOTE"
+    else bad+=("$p: $DV_ERR"); fi
   done < <(projects_of "$conts")
   local sa; sa=$(standalone_of "$conts" | paste -sd' ' -)
   [[ -n $sa ]] && record warn "$en" "$img" "standalone container(s) not redeployed, do by hand: $sa"
@@ -706,7 +751,7 @@ redeploy_projects() {  # eid en img conts label  (img = the -patched ref the con
 }
 
 apply_patched() {  # eid en img up inf conts
-  local eid=$1 en=$2 img=$3 up=$4 inf=$5 conts=$6 pre_up new_up fx sa
+  local eid=$1 en=$2 img=$3 up=$4 inf=${5% (will *} conts=$6 pre_up new_up fx sa
   if [[ -z $API_SCOPE ]]; then record fail "$en" "$img" "upstream has an update, but the patch API wasn't found — patch by hand"; return; fi
   pre_up=$(image_id "$eid" "$up")
   if ! spin "[$en] pulling $up…" cli --agent "$eid" images pull "$up"; then
