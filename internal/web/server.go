@@ -88,6 +88,9 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /runs/{id}/cancel", s.cancel)
 	static, _ := fs.Sub(assets, "static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, static, "favicon.ico") // browsers ask for it at the root
+	})
 
 	cop := http.NewCrossOriginProtection()
 	for _, o := range s.cfg.TrustedOrigins {

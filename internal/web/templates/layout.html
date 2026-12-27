@@ -4,13 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.}} · arcane-update</title>
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 </head>
 <body>
 {{end}}
 {{define "header"}}<header>
-  <a href="/" class="brand">arcane-update</a>
+  <a href="/" class="brand"><img src="/static/logo.svg" alt="" width="28" height="28">arcane-update</a>
   <span class="user">{{if .NoAuth}}<span class="noauth" title="started with --no-auth">no auth</span> {{end}}{{.Name}}</span>
 </header>
 <main>

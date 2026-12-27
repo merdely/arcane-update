@@ -704,3 +704,23 @@ func TestManPageCoversServe(t *testing.T) {
 		}
 	}
 }
+
+func TestIconsAndLogo(t *testing.T) {
+	hs := newHarness(t)
+	for path, ct := range map[string]string{
+		"/favicon.ico":                 "image/",
+		"/static/logo.svg":             "image/svg+xml",
+		"/static/apple-touch-icon.png": "image/png",
+	} {
+		w := hs.do("GET", path, nil)
+		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), ct) || w.Body.Len() == 0 {
+			t.Errorf("%s: %d %q (%d bytes)", path, w.Code, w.Header().Get("Content-Type"), w.Body.Len())
+		}
+	}
+	page := hs.do("GET", "/", nil).Body.String()
+	for _, want := range []string{`<link rel="icon" href="/static/logo.svg"`, `href="/favicon.ico"`, `class="brand"><img src="/static/logo.svg"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page lacks %s", want)
+		}
+	}
+}
