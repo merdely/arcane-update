@@ -1,0 +1,24 @@
+# arcane-update behind Authentik forward-auth. Create the Authentik side first
+# (README: "Running it in Docker"). authentik-server:9000 is Authentik's server
+# (its embedded outpost); use its address/URL if it isn't on this Docker network.
+
+arcane-update.erdely.in {
+	route {
+		# Never pass on identity headers from the client. Caddy 2.11.2+ already drops
+		# them for copy_headers, older versions didn't (GHSA-7r4p-vjf4-gxv4).
+		request_header -X-Authentik-Username
+		request_header -X-Authentik-Groups
+
+		# Authentik's login redirect and callback
+		reverse_proxy /outpost.goauthentik.io/* http://authentik-server:9000
+
+		forward_auth http://authentik-server:9000 {
+			uri /outpost.goauthentik.io/auth/caddy
+			copy_headers X-Authentik-Username X-Authentik-Groups
+			trusted_proxies private_ranges
+		}
+
+		# Live progress is server-sent events; Caddy flushes those immediately.
+		reverse_proxy arcane-update:8080
+	}
+}

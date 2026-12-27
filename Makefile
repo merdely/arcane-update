@@ -5,9 +5,10 @@ PREFIX  ?= $(HOME)/.local
 GO      ?= go
 LISTEN  ?= 127.0.0.1:8080
 ARGS    ?=
+IMAGE   ?= arcane-update:latest
 
 .DEFAULT_GOAL := build
-.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth install uninstall clean
+.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth install uninstall docker clean
 
 help: ## list targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-13s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -47,6 +48,9 @@ install: build ## install to $(PREFIX)/bin
 
 uninstall: ## remove $(PREFIX)/bin/$(BIN)
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN)
+
+docker: ## build the container image $(IMAGE)
+	docker build -t $(IMAGE) .
 
 clean: ## remove the built binary
 	rm -f $(BIN)

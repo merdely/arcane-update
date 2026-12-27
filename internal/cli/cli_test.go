@@ -34,3 +34,26 @@ func TestFlags(t *testing.T) {
 		t.Error("extra argument accepted")
 	}
 }
+
+func TestLoadConfigKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	os.WriteFile(key, []byte("arc_secret\n"), 0o600)
+	t.Setenv("ARCANE_CLI_CONFIG", filepath.Join(dir, "none.yml"))
+	t.Setenv("ARCANE_URL", "https://arcane.example")
+	t.Setenv("ARCANE_API_KEY", "")
+	t.Setenv("ARCANE_TOKEN", "")
+	t.Setenv("ARCANE_API_KEY_FILE", key)
+	if c, err := LoadConfig(); err != nil || c.APIKey != "arc_secret" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	t.Setenv("ARCANE_API_KEY", "from-env")
+	if c, _ := LoadConfig(); c.APIKey != "from-env" {
+		t.Errorf("ARCANE_API_KEY should win over the file: %q", c.APIKey)
+	}
+	t.Setenv("ARCANE_API_KEY", "")
+	t.Setenv("ARCANE_API_KEY_FILE", filepath.Join(dir, "missing"))
+	if _, err := LoadConfig(); err == nil {
+		t.Error("missing key file accepted")
+	}
+}

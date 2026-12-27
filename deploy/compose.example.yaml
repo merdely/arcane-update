@@ -1,0 +1,46 @@
+# arcane-update behind Caddy + Authentik (see deploy/Caddyfile.example and the README).
+# Copy next to the repo checkout as compose.yaml (or point Arcane at it), put the Arcane
+# API key in ./arcane_api_key, and adjust the values marked CHANGE.
+name: arcane-update
+
+services:
+  arcane-update:
+    build:
+      context: ..            # the repo root (where the Dockerfile is)
+    image: arcane-update:latest
+    container_name: arcane-update
+    restart: unless-stopped
+    environment:
+      ARCANE_URL: https://arcane.erdely.in          # CHANGE if needed
+      ARCANE_API_KEY_FILE: /run/secrets/arcane_api_key
+      # who Authentik says the user is (its Caddy outpost headers)
+      ARCANE_UPDATE_USER_HEADER: X-Authentik-Username
+      ARCANE_UPDATE_GROUPS_HEADER: X-Authentik-Groups
+      # who may use it: Authentik group names (comma separated) and/or usernames
+      ARCANE_UPDATE_ALLOW_GROUPS: authentik Admins    # CHANGE
+      # ARCANE_UPDATE_ALLOW_USERS: mike
+      # Caddy's address as this container sees it. Narrowest is Caddy's own IP (give
+      # Caddy a fixed ipv4_address); the whole proxy network also works, but then any
+      # container on it could claim to be anyone.
+      ARCANE_UPDATE_TRUSTED_PROXIES: 172.30.0.2       # CHANGE
+      TZ: America/New_York                            # CHANGE (times shown in the UI)
+      # PATCH_SEVERITY: critical,high
+    secrets:
+      - arcane_api_key
+    volumes:
+      - arcane-update:/data   # run history
+    networks:
+      - proxy
+    # No ports: only Caddy, on the proxy network, can reach it.
+
+secrets:
+  arcane_api_key:
+    file: ./arcane_api_key
+
+volumes:
+  arcane-update:
+
+networks:
+  proxy:
+    external: true
+    name: caddy               # CHANGE to the network your Caddy container is on

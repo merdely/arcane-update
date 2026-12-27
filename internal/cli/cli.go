@@ -40,7 +40,8 @@ const usageText = `usage: arcane-update [options]
       --debug DIR      save every raw API response into DIR (for troubleshooting)
   -h, --help
 
-Server and key come from ARCANE_URL / ARCANE_API_KEY (or ARCANE_TOKEN), else from
+Server and key come from ARCANE_URL / ARCANE_API_KEY (or ARCANE_TOKEN; *_FILE reads
+the value from a file), else from
 arcane-cli's config (~/.config/arcanecli.yml, or ARCANE_CLI_CONFIG).
 Other env: ARCANE_AUTH_HEADER, ARCANE_PATCH_SUFFIX, PATCH_SEVERITY,
 SCAN_TIMEOUT / PATCH_TIMEOUT / POLL_INTERVAL (seconds).
@@ -99,6 +100,19 @@ var cfgLine = regexp.MustCompile(`(?i)^\s*(server[-_]?url|api[-_]?key)\s*:\s*["'
 func LoadConfig() (Config, error) {
 	c := Config{URL: os.Getenv("ARCANE_URL"), APIKey: os.Getenv("ARCANE_API_KEY"),
 		Token: os.Getenv("ARCANE_TOKEN"), AuthHeader: cmpOr(os.Getenv("ARCANE_AUTH_HEADER"), "X-API-Key")}
+	// ARCANE_API_KEY_FILE / ARCANE_TOKEN_FILE: read from a file (Docker secrets)
+	for _, f := range []struct {
+		env string
+		dst *string
+	}{{"ARCANE_API_KEY_FILE", &c.APIKey}, {"ARCANE_TOKEN_FILE", &c.Token}} {
+		if p := os.Getenv(f.env); p != "" && *f.dst == "" {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return c, fmt.Errorf("%s: %w", f.env, err)
+			}
+			*f.dst = strings.TrimSpace(string(b))
+		}
+	}
 	path := os.Getenv("ARCANE_CLI_CONFIG")
 	if path == "" {
 		if home, err := os.UserHomeDir(); err == nil {

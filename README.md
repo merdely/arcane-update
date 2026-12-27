@@ -61,6 +61,35 @@ the port can apply updates, so keep it on localhost or an SSH tunnel.
 `/healthz` answers without auth for container health checks. Every flag can also
 be set as `ARCANE_UPDATE_<FLAG>`; see `arcane-update serve --help`.
 
+## Running it in Docker
+
+`make docker` (or `docker build -t arcane-update .`) builds a small static image
+(distroless, non-root, multi-arch with `docker buildx`). It runs `serve` on :8080,
+keeps run history in the `/data` volume, and checks its own health with
+`arcane-update healthcheck`. The base images are build args (`GO_IMAGE`,
+`BASE_IMAGE`). The CLI works from it too: `docker run --rm -it -e ARCANE_URL=… -e
+ARCANE_API_KEY=… arcane-update -n`. `ARCANE_API_KEY_FILE` (and `ARCANE_TOKEN_FILE`)
+read the key from a file, e.g. a Docker secret.
+
+`deploy/compose.example.yaml` and `deploy/Caddyfile.example` put it behind Caddy
+with Authentik forward-auth at `https://arcane-update.erdely.in`:
+
+1. In Authentik, create an application with a **Proxy Provider** in **Forward auth
+   (single application)** mode, external host `https://arcane-update.erdely.in`.
+   Restrict it to the right group (policy binding) and add it to the outpost (the
+   embedded one is fine).
+2. Put the Arcane API key in `arcane_api_key` next to the compose file, set the
+   `CHANGE` values (allowed groups, Caddy's address for
+   `ARCANE_UPDATE_TRUSTED_PROXIES`, the proxy network, `TZ`) and start it. It
+   publishes no ports; only Caddy reaches it.
+3. Add the Caddyfile block and reload Caddy.
+
+Authentik sends the user in `X-Authentik-Username` and the groups, `|`-separated,
+in `X-Authentik-Groups`; the compose file points `ARCANE_UPDATE_USER_HEADER` /
+`ARCANE_UPDATE_GROUPS_HEADER` at them. The Caddyfile strips both from incoming
+requests before forward-auth, because Caddy before 2.11.2 passed a client's own
+copy through when the auth response lacked one.
+
 ## Vulnerability patching
 
 Every newly pulled image is scanned with Arcane's vulnerability scanner. When the

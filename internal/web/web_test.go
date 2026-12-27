@@ -496,3 +496,18 @@ func TestMain(m *testing.M) {
 	os.Setenv("TZ", "UTC")
 	os.Exit(m.Run())
 }
+
+func TestHealthURL(t *testing.T) {
+	for in, want := range map[string]string{
+		":8080":         "http://127.0.0.1:8080/healthz",
+		"0.0.0.0:9000":  "http://127.0.0.1:9000/healthz",
+		"[::]:80":       "http://127.0.0.1:80/healthz",
+		"10.0.0.5:8080": "http://10.0.0.5:8080/healthz",
+		"[::1]:8080":    "http://[::1]:8080/healthz",
+		"nonsense":      "http://127.0.0.1:8080/healthz",
+	} {
+		if got := healthURL(in); got != want {
+			t.Errorf("healthURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
