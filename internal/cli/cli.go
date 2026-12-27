@@ -24,6 +24,7 @@ import (
 
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/engine"
+	"src.erdely.in/mike/arcane-update/internal/notify"
 )
 
 const usageText = `usage: arcane-update [options]
@@ -37,6 +38,7 @@ const usageText = `usage: arcane-update [options]
       --no-auto-patch  don't scan/patch regular images; always re-patch -patched ones
       --patch-severity LIST  only fixable vulns of these severities trigger a patch
                        (comma list of critical,high,medium,low,unknown; default: all)
+      --no-notify      don't send the ntfy notification (when ARCANE_UPDATE_NTFY_TOPIC is set)
       --debug DIR      save every raw API response into DIR (for troubleshooting)
   -h, --help
 
@@ -45,11 +47,14 @@ the value from a file), else from
 arcane-cli's config (~/.config/arcanecli.yml, or ARCANE_CLI_CONFIG).
 Other env: ARCANE_AUTH_HEADER, ARCANE_PATCH_SUFFIX, PATCH_SEVERITY,
 SCAN_TIMEOUT / PATCH_TIMEOUT / POLL_INTERVAL (seconds).
+Notifications: ARCANE_UPDATE_NTFY_TOPIC (a topic, or https://server/topic), _SERVER
+(default https://ntfy.sh), _TOKEN / _TOKEN_FILE or _USER / _PASSWORD, and _ON
+(changes, the default; problems; always). See arcane-update serve --help.
 `
 
 type flags struct {
-	dryRun, yes, noRefresh, noFallback, noAutoPatch bool
-	agents, severity, debugDir                      string
+	dryRun, yes, noRefresh, noFallback, noAutoPatch, noNotify bool
+	agents, severity, debugDir                                string
 }
 
 func parseFlags(args []string, stderr io.Writer) (flags, error) {
@@ -68,6 +73,7 @@ func parseFlags(args []string, stderr io.Writer) (flags, error) {
 	fs.BoolVar(&f.noRefresh, "no-refresh", false, "")
 	fs.BoolVar(&f.noFallback, "no-fallback", false, "")
 	fs.BoolVar(&f.noAutoPatch, "no-auto-patch", false, "")
+	fs.BoolVar(&f.noNotify, "no-notify", false, "")
 	fs.StringVar(&f.severity, "patch-severity", os.Getenv("PATCH_SEVERITY"), "")
 	fs.StringVar(&f.debugDir, "debug", "", "")
 	help := false
@@ -236,18 +242,45 @@ func Run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, c, opt, f, ui)
+	var ntfy *notify.Ntfy
+	if !f.noNotify {
+		if ntfy, err = notify.New(notify.EnvConfig()); err != nil {
+			ui.Error(err.Error())
+			return 1
+		}
+	}
+	return run(ctx, c, opt, f, ui, ntfy)
 }
 
-func run(ctx context.Context, c *arcane.Client, opt engine.Options, f flags, ui *termUI) int {
+func run(ctx context.Context, c *arcane.Client, opt engine.Options, f flags, ui *termUI, ntfy *notify.Ntfy) int {
 	eng := engine.New(c, opt, ui)
+	rep := notify.Report{Unattended: !ui.ask}
+	send := func() {
+		rep.Results, rep.Cancelled = eng.Results(), ctx.Err() != nil
+		if ntfy != nil && ntfy.Wants(rep) {
+			nctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := ntfy.Send(nctx, notify.Build(rep)); err != nil {
+				ui.Warn("notification failed: " + err.Error())
+			}
+		}
+	}
+	done := func() int { // summary, log, notification
+		code := finish(eng, ui)
+		send()
+		return code
+	}
 	agents, err := eng.AgentList(ctx)
 	if err != nil {
 		ui.Error(err.Error())
+		rep.Error = err.Error()
+		send()
 		return 1
 	}
 	if len(agents) == 0 {
 		ui.Error("no matching agents")
+		rep.Error = "no matching agents"
+		send()
 		return 1
 	}
 	var an []string
@@ -257,13 +290,14 @@ func run(ctx context.Context, c *arcane.Client, opt engine.Options, f flags, ui 
 	ui.Info("agents: " + strings.Join(an, " "))
 
 	cands := eng.Discover(ctx, agents)
+	rep.Found = cands
 	if ctx.Err() != nil {
 		ui.Warn("cancelled")
 		return 130
 	}
 	if len(cands) == 0 {
 		fmt.Println(ui.style(styleOK, fmt.Sprintf("Everything is up to date across %d agent(s).", len(agents))))
-		return finish(eng, ui)
+		return done()
 	}
 
 	labels := make([]string, len(cands))
@@ -321,19 +355,20 @@ func run(ctx context.Context, c *arcane.Client, opt engine.Options, f flags, ui 
 	}
 	if len(todo) == 0 {
 		ui.Info("Nothing selected.")
-		return finish(eng, ui)
+		return done()
 	}
 	if f.dryRun {
 		fmt.Println(ui.style(styleWarn, fmt.Sprintf("Dry run — would update %d item(s); nothing changed.", len(todo))))
-		return finish(eng, ui)
+		return done()
 	}
 	if !f.yes && !ui.Confirm(ctx, fmt.Sprintf("Update %d item(s) now?", len(todo))) {
 		ui.Warn("aborted")
 		return 1
 	}
 
+	rep.Applied = true
 	eng.Apply(ctx, todo)
-	code := finish(eng, ui)
+	code := done()
 	if ctx.Err() != nil {
 		ui.Warn("cancelled")
 		return 130

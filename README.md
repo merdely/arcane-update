@@ -61,6 +61,38 @@ the port can apply updates, so keep it on localhost or an SSH tunnel.
 `/healthz` answers without auth for container health checks. Every flag can also
 be set as `ARCANE_UPDATE_<FLAG>`; see `arcane-update serve --help`.
 
+## Schedules and notifications
+
+`serve` can start runs on a cron schedule (`--schedule "30 4 * * *"`, or `@daily`
+etc.; times are in `TZ`):
+
+- `--schedule-mode plan` (default) finds updates, sends a notification linking to
+  the run, and waits up to `--schedule-wait` (12h) for someone to pick what to
+  apply. If nobody does, nothing is applied.
+- `--schedule-mode apply` applies everything it finds, like the CLI's `-y`. When
+  re-patching a `-patched` image fails it stays on the old patched image
+  (`--schedule-fallback never`) unless you choose `always`.
+
+A scheduled run that comes due while another run is going is skipped (and
+notified). `--schedule-agents` limits scheduled runs to some agents.
+
+Both the CLI and `serve` can report runs to [ntfy](https://ntfy.sh):
+
+| Variable (serve flag) | |
+|---|---|
+| `ARCANE_UPDATE_NTFY_TOPIC` (`--ntfy-topic`) | topic; a full URL like `https://ntfy.example/arcane` sets the server too. Notifications are off without it |
+| `ARCANE_UPDATE_NTFY_SERVER` (`--ntfy-server`) | server, default `https://ntfy.sh` |
+| `ARCANE_UPDATE_NTFY_TOKEN` / `_TOKEN_FILE` | access token, or |
+| `ARCANE_UPDATE_NTFY_USER` / `_PASSWORD` | basic auth |
+| `ARCANE_UPDATE_NTFY_ON` (`--ntfy-on`) | `changes` (default), `problems` or `always` |
+
+`changes` sends a notification when updates were applied, something warned or
+failed, or a run nobody was watching (cron, schedule) found updates. `problems`
+sends only for warnings and failures. `always` sends for every run. Scheduled
+plans always send when they find updates, since they are waiting for you. With
+`--public-url` (e.g. `https://arcane-update.erdely.in`) notifications link to the
+run. `arcane-update --no-notify` skips the notification for one CLI run.
+
 ## Running it in Docker
 
 `make docker` (or `docker build -t arcane-update .`) builds a small static image

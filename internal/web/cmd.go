@@ -9,14 +9,18 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/cli"
+	"src.erdely.in/mike/arcane-update/internal/engine"
+	"src.erdely.in/mike/arcane-update/internal/notify"
 )
 
 const serveUsage = `usage: arcane-update serve [options]
@@ -40,6 +44,29 @@ forward-auth: Authelia, Authentik, oauth2-proxy, …) and passes the user in a h
                           anonymous)
   --trusted-origin URL    an extra origin allowed to POST (repeatable; same-origin
                           requests are always allowed)
+  --choose-timeout DUR    how long found updates wait for a choice (default 1h)
+  --public-url URL        the UI's external URL (https://arcane-update.example), so
+                          notifications link to the run
+
+Scheduled runs:
+  --schedule CRON         start a run on this schedule: 5-field cron ("30 4 * * *")
+                          or @hourly/@daily/@weekly/@monthly, in the TZ timezone
+  --schedule-mode MODE    plan: find updates, notify, wait for someone to choose
+                          (default); apply: apply everything found, like -y
+  --schedule-agents LIST  only these agents (default all)
+  --schedule-fallback F   apply mode, when re-patching fails: never (default, stay
+                          on the old patched image) or always (switch to unpatched)
+  --schedule-wait DUR     plan mode: how long updates wait for a choice (default 12h)
+
+Notifications (ntfy):
+  --ntfy-topic TOPIC      topic to publish to; a full URL (https://ntfy.example/topic)
+                          sets the server too
+  --ntfy-server URL       ntfy server (default https://ntfy.sh)
+  --ntfy-on WHEN          changes (default: applied updates, problems, updates found
+                          by the schedule), problems (warnings/failures) or always
+  Access: ARCANE_UPDATE_NTFY_TOKEN (or _TOKEN_FILE), or _USER and _PASSWORD.
+  Scheduled plans always notify when they find updates.
+
   --state-dir DIR         where run history is kept (default ~/.local/state/arcane-update)
   --keep N                runs kept in history (default 200)
   --debug DIR             save every raw Arcane API response into DIR
@@ -63,12 +90,23 @@ func env(name, def string) string {
 	return def
 }
 
+func envDuration(name string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(env(name, "")); err == nil {
+		return d
+	}
+	return def
+}
+
 func envBool(name string) bool {
 	b, _ := strconv.ParseBool(env(name, "false"))
 	return b
 }
 
 type serveFlags struct {
+	chooseTimeout, scheduleWait                                     time.Duration
+	publicURL, schedule, scheduleMode, scheduleAgents, scheduleFall string
+	ntfy                                                            notify.Config
+
 	listen, trusted, userHeader, groupsHeader, users, groups, stateDir, debugDir string
 	anyUser, noAuth                                                              bool
 	noAuthUser                                                                   string
@@ -89,6 +127,17 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, error) {
 	fs.BoolVar(&f.anyUser, "allow-any-user", envBool("ALLOW_ANY_USER"), "")
 	fs.BoolVar(&f.noAuth, "no-auth", envBool("NO_AUTH"), "")
 	fs.StringVar(&f.noAuthUser, "no-auth-user", env("NO_AUTH_USER", "anonymous"), "")
+	fs.DurationVar(&f.chooseTimeout, "choose-timeout", envDuration("CHOOSE_TIMEOUT", time.Hour), "")
+	fs.StringVar(&f.publicURL, "public-url", env("PUBLIC_URL", ""), "")
+	fs.StringVar(&f.schedule, "schedule", env("SCHEDULE", ""), "")
+	fs.StringVar(&f.scheduleMode, "schedule-mode", env("SCHEDULE_MODE", ModePlan), "")
+	fs.StringVar(&f.scheduleAgents, "schedule-agents", env("SCHEDULE_AGENTS", ""), "")
+	fs.StringVar(&f.scheduleFall, "schedule-fallback", env("SCHEDULE_FALLBACK", string(engine.FallbackNever)), "")
+	fs.DurationVar(&f.scheduleWait, "schedule-wait", envDuration("SCHEDULE_WAIT", 12*time.Hour), "")
+	f.ntfy = notify.EnvConfig()
+	fs.StringVar(&f.ntfy.Topic, "ntfy-topic", f.ntfy.Topic, "")
+	fs.StringVar(&f.ntfy.Server, "ntfy-server", f.ntfy.Server, "")
+	fs.StringVar(&f.ntfy.When, "ntfy-on", f.ntfy.When, "")
 	fs.StringVar(&f.stateDir, "state-dir", env("STATE_DIR", ""), "")
 	fs.IntVar(&f.keep, "keep", 200, "")
 	fs.StringVar(&f.debugDir, "debug", env("DEBUG", ""), "")
@@ -157,6 +206,36 @@ func cmpOr(a, b string) string {
 	return b
 }
 
+// scheduleFrom builds the schedule (nil when there is none).
+func scheduleFrom(f serveFlags, base engine.Options) (*Schedule, error) {
+	if strings.TrimSpace(f.schedule) == "" {
+		return nil, nil
+	}
+	c, err := ParseCron(f.schedule)
+	if err != nil {
+		return nil, err
+	}
+	sc := &Schedule{Cron: c, Mode: strings.ToLower(f.scheduleMode), Wait: f.scheduleWait,
+		Options: RunOptions{Agents: splitList(f.scheduleAgents), Refresh: true, AutoPatch: base.AutoPatch,
+			Severity: base.Severity, Fallback: engine.Fallback(strings.ToLower(f.scheduleFall))}}
+	if sc.Mode != ModePlan && sc.Mode != ModeApply {
+		return nil, fmt.Errorf("--schedule-mode must be plan or apply, not %q", f.scheduleMode)
+	}
+	switch sc.Options.Fallback {
+	case engine.FallbackNever, engine.FallbackAlways:
+	case engine.FallbackAsk:
+		if sc.Mode == ModeApply {
+			return nil, errors.New("--schedule-fallback ask needs someone to answer; use never or always with apply mode")
+		}
+	default:
+		return nil, fmt.Errorf("--schedule-fallback must be never or always, not %q", f.scheduleFall)
+	}
+	if sc.Wait <= 0 {
+		return nil, errors.New("--schedule-wait must be positive")
+	}
+	return sc, nil
+}
+
 // Main is "arcane-update serve"; it returns the exit code.
 func Main(args []string) int {
 	f, err := parseServeFlags(args, os.Stderr)
@@ -201,8 +280,25 @@ func serve(f serveFlags) error {
 		c.DebugDir = f.debugDir
 		return c
 	}
+	base := cli.EnvOptions()
+	sched, err := scheduleFrom(f, base)
+	if err != nil {
+		return err
+	}
+	ntfy, err := notify.New(f.ntfy)
+	if err != nil {
+		return err
+	}
+	if f.publicURL != "" {
+		if u, err := url.Parse(f.publicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("--public-url %q: want https://host", f.publicURL)
+		}
+	}
+	if f.chooseTimeout <= 0 {
+		return errors.New("--choose-timeout must be positive")
+	}
 	s, err := New(Config{Auth: auth, TrustedOrigins: f.origins, NewClient: newClient,
-		Base: cli.EnvOptions(), Store: store})
+		Base: base, Store: store, ChooseTimeout: f.chooseTimeout, Notify: ntfy, PublicURL: f.publicURL, Schedule: sched})
 	if err != nil {
 		return err
 	}
@@ -215,6 +311,13 @@ func serve(f serveFlags) error {
 	} else {
 		slog.Info("arcane-update serve", "arcane", cfg.URL, "state", f.stateDir, "trusted-proxies", f.trusted,
 			"user-header", auth.UserHeader, "users", auth.Users, "groups", auth.Groups, "any-user", auth.AnyUser)
+	}
+	if sched != nil {
+		slog.Info("scheduled runs", "schedule", sched.Cron.String(), "mode", sched.Mode, "agents", sched.Options.Agents,
+			"fallback", sched.Options.Fallback)
+	}
+	if ntfy != nil {
+		slog.Info("notifications", "ntfy", ntfy.String(), "on", ntfy.When)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

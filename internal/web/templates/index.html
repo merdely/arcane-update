@@ -34,6 +34,15 @@
   </form>
 </section>
 {{end}}
+{{if or .Schedule .Notify}}
+<section class="card">
+  <h2>Automation</h2>
+  {{with .Schedule}}<p>Scheduled runs: <code>{{.Cron}}</code>, <strong>{{.Mode}}</strong> mode
+    ({{if eq .Mode "apply"}}applies every update found; fallback: {{.Options.Fallback}}{{else}}finds updates and waits up to {{.Wait}} for a choice{{end}}).
+    {{if not $.NextRun.IsZero}}Next: {{when $.NextRun}}.{{end}}</p>{{end}}
+  {{with .Notify}}<p>Notifications: ntfy {{.}}</p>{{end}}
+</section>
+{{end}}
 <section>
   <h2>History</h2>
   {{if .Runs}}
@@ -43,7 +52,7 @@
     {{range .Runs}}{{$n := .Counts}}
       <tr>
         <td><a href="/runs/{{.ID}}">{{when .Started}}</a></td>
-        <td>{{.User}}{{if and .AppliedBy (ne .AppliedBy .User)}} / {{.AppliedBy}}{{end}}</td>
+        <td>{{if .Trigger}}⏰ {{end}}{{.User}}{{if and .AppliedBy (ne .AppliedBy .User)}} / {{.AppliedBy}}{{end}}</td>
         <td><span class="phase {{.Phase}}">{{.Phase}}</span></td>
         <td>{{len .Candidates}}</td>
         <td>{{cnt $n "ok"}}</td><td>{{cnt $n "warn"}}</td><td>{{cnt $n "fail"}}</td>

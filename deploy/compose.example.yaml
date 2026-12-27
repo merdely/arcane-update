@@ -25,6 +25,16 @@ services:
       ARCANE_UPDATE_TRUSTED_PROXIES: 172.30.0.2       # CHANGE
       TZ: America/New_York                            # CHANGE (times shown in the UI)
       # PATCH_SEVERITY: critical,high
+      ARCANE_UPDATE_PUBLIC_URL: https://arcane-update.erdely.in   # links in notifications
+      # Scheduled runs (optional): plan = find updates, notify, wait for you to pick;
+      # apply = apply everything found
+      # ARCANE_UPDATE_SCHEDULE: "30 4 * * *"
+      # ARCANE_UPDATE_SCHEDULE_MODE: plan
+      # Notifications (optional): ntfy topic, on ntfy.sh or your own server
+      # ARCANE_UPDATE_NTFY_TOPIC: arcane-updates
+      # ARCANE_UPDATE_NTFY_SERVER: https://ntfy.erdely.in               # CHANGE
+      # ARCANE_UPDATE_NTFY_TOKEN_FILE: /run/secrets/ntfy_token          # and add the secret
+      # ARCANE_UPDATE_NTFY_ON: changes                                  # or problems, always
     secrets:
       - arcane_api_key
     volumes:

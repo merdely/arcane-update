@@ -17,6 +17,7 @@ import (
 
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/engine"
+	"src.erdely.in/mike/arcane-update/internal/notify"
 )
 
 // fakeArcane is a tiny Arcane: one agent with one standalone container that has an
@@ -509,5 +510,172 @@ func TestHealthURL(t *testing.T) {
 		if got := healthURL(in); got != want {
 			t.Errorf("healthURL(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// ntfySink collects what would have been published.
+type ntfySink struct {
+	mu  sync.Mutex
+	got []notify.Message
+}
+
+func (k *ntfySink) RoundTrip(r *http.Request) (*http.Response, error) {
+	var m notify.Message
+	_ = json.NewDecoder(r.Body).Decode(&m)
+	k.mu.Lock()
+	k.got = append(k.got, m)
+	k.mu.Unlock()
+	return &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}}, nil
+}
+
+func (k *ntfySink) msgs() []notify.Message {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]notify.Message(nil), k.got...)
+}
+
+func withNtfy(t *testing.T, hs *harness) *ntfySink {
+	n, err := notify.New(notify.Config{Topic: "https://ntfy.example/arcane"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := &ntfySink{}
+	n.HTTP = &http.Client{Transport: k}
+	hs.s.cfg.Notify, hs.s.cfg.PublicURL = n, "https://arcane-update.example/"
+	return k
+}
+
+func schedule(t *testing.T, mode string) *Schedule {
+	f := serveFlags{schedule: "@daily", scheduleMode: mode, scheduleFall: "never", scheduleWait: time.Hour}
+	sc, err := scheduleFrom(f, engine.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sc
+}
+
+func (hs *harness) latest() *Run {
+	hs.s.mu.Lock()
+	defer hs.s.mu.Unlock()
+	if len(hs.s.runs) == 0 {
+		hs.t.Fatal("no runs")
+	}
+	return hs.s.runs[0]
+}
+
+func TestScheduledApply(t *testing.T) {
+	hs := newHarness(t)
+	k := withNtfy(t, hs)
+	hs.s.cfg.Schedule = schedule(t, ModeApply)
+	hs.s.runScheduled()
+	run := hs.latest()
+	waitOver(t, run)
+	snap := run.snapshot()
+	if snap.Phase != Done || snap.Trigger != TriggerSchedule || snap.AppliedBy != TriggerSchedule || hs.fake.updated != 1 {
+		t.Fatalf("phase %s trigger %q applied by %q updates %d", snap.Phase, snap.Trigger, snap.AppliedBy, hs.fake.updated)
+	}
+	m := k.msgs()
+	if len(m) != 1 || m[0].Title != "arcane-update: 1 updated" || m[0].Click != "https://arcane-update.example/runs/"+run.ID {
+		t.Fatalf("notifications %+v", m)
+	}
+	if page := hs.do("GET", "/runs/"+run.ID, nil).Body.String(); !strings.Contains(page, "Started by the schedule") {
+		t.Error("run page doesn't say the schedule started it")
+	}
+	if page := hs.do("GET", "/", nil).Body.String(); !strings.Contains(page, "<code>@daily</code>") || !strings.Contains(page, "ntfy https://ntfy.example/arcane") {
+		t.Error("index doesn't show the schedule and notifications")
+	}
+}
+
+func TestScheduledPlanWaitsAndNotifies(t *testing.T) {
+	hs := newHarness(t)
+	k := withNtfy(t, hs)
+	hs.s.cfg.Schedule = schedule(t, ModePlan)
+	hs.s.runScheduled()
+	run := hs.latest()
+	waitPhase(t, run, Choosing)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(k.msgs()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	m := k.msgs()
+	if len(m) != 1 || !strings.Contains(m[0].Title, "1 update(s) waiting for your choice") || !strings.Contains(m[0].Message, "x/app:1 (1.0 → 1.1)") {
+		t.Fatalf("waiting notification %+v", m)
+	}
+	// someone declines: no second notification saying the same thing
+	hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"finish"}})
+	waitOver(t, run)
+	if m := k.msgs(); len(m) != 1 || hs.fake.updated != 0 {
+		t.Fatalf("after declining: %+v, updates %d", m, hs.fake.updated)
+	}
+}
+
+func TestScheduledRunSkippedWhileBusy(t *testing.T) {
+	hs := newHarness(t)
+	k := withNtfy(t, hs)
+	hs.s.cfg.Schedule = schedule(t, ModeApply)
+	manual := hs.start()
+	waitPhase(t, manual, Choosing)
+	hs.s.runScheduled()
+	if hs.latest() != manual {
+		t.Fatal("a scheduled run started while another was going")
+	}
+	if m := k.msgs(); len(m) != 1 || m[0].Title != "arcane-update: scheduled run skipped" || !strings.Contains(m[0].Message, "still in progress") {
+		t.Fatalf("notifications %+v", m)
+	}
+	manual.Cancel()
+	waitOver(t, manual)
+}
+
+func TestManualRunNotifications(t *testing.T) {
+	hs := newHarness(t)
+	k := withNtfy(t, hs)
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+	if len(k.msgs()) != 0 {
+		t.Fatal("manual runs shouldn't notify while someone is choosing")
+	}
+	hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"finish"}})
+	waitOver(t, run)
+	if m := k.msgs(); len(m) != 0 {
+		t.Fatalf("declined manual run notified: %+v", m)
+	}
+	hs.fake.mu.Lock()
+	hs.fake.imageID = "sha256:old"
+	hs.fake.mu.Unlock()
+	run = hs.start()
+	waitPhase(t, run, Choosing)
+	hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"apply"}, "c": {"0"}})
+	waitOver(t, run)
+	if m := k.msgs(); len(m) != 1 || m[0].Title != "arcane-update: 1 updated" {
+		t.Fatalf("applied manual run: %+v", m)
+	}
+}
+
+func TestScheduleFlags(t *testing.T) {
+	if sc, err := scheduleFrom(serveFlags{}, engine.DefaultOptions()); sc != nil || err != nil {
+		t.Fatal("no schedule should be nil")
+	}
+	ok := serveFlags{schedule: "30 4 * * *", scheduleMode: "apply", scheduleFall: "always", scheduleWait: time.Hour, scheduleAgents: "earth,pluto"}
+	sc, err := scheduleFrom(ok, engine.DefaultOptions())
+	if err != nil || sc.Mode != ModeApply || sc.Options.Fallback != engine.FallbackAlways || len(sc.Options.Agents) != 2 || !sc.Options.Refresh {
+		t.Fatalf("%+v %v", sc, err)
+	}
+	for _, mut := range []func(*serveFlags){
+		func(f *serveFlags) { f.schedule = "every day" },
+		func(f *serveFlags) { f.scheduleMode = "yolo" },
+		func(f *serveFlags) { f.scheduleFall = "ask" }, // nobody to ask in apply mode
+		func(f *serveFlags) { f.scheduleFall = "maybe" },
+		func(f *serveFlags) { f.scheduleWait = 0 },
+	} {
+		f := ok
+		mut(&f)
+		if _, err := scheduleFrom(f, engine.DefaultOptions()); err == nil {
+			t.Errorf("accepted %+v", f)
+		}
+	}
+	f := ok
+	f.scheduleMode, f.scheduleFall = "plan", "ask"
+	if _, err := scheduleFrom(f, engine.DefaultOptions()); err != nil {
+		t.Errorf("plan mode with ask: %v", err)
 	}
 }

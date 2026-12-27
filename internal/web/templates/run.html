@@ -2,7 +2,7 @@
 {{$r := .Run}}
 <section class="card">
   <h1>Run {{$r.ID}} <span class="phase {{$r.Phase}}">{{$r.Phase}}</span></h1>
-  <p>Started by {{$r.User}} at {{when $r.Started}}{{if not $r.Finished.IsZero}}, finished {{when $r.Finished}} ({{took $r.Started $r.Finished}}){{end}}.
+  <p>Started {{if $r.Trigger}}by the schedule{{else}}by {{$r.User}}{{end}} at {{when $r.Started}}{{if not $r.Finished.IsZero}}, finished {{when $r.Finished}} ({{took $r.Started $r.Finished}}){{end}}.
      {{if $r.AppliedBy}}Applied by {{$r.AppliedBy}}.{{end}}</p>
   <p class="hint">Agents: {{if $r.Agents}}{{join $r.Agents ", "}}{{else if $r.Options.Agents}}{{join $r.Options.Agents ", "}}{{else}}all{{end}} ·
      re-check registries: {{if $r.Options.Refresh}}yes{{else}}no{{end}} ·

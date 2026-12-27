@@ -52,6 +52,7 @@ type Run struct {
 
 	ID         string             `json:"id"`
 	User       string             `json:"user"`
+	Trigger    string             `json:"trigger,omitempty"` // "" (someone started it) or "schedule"
 	Started    time.Time          `json:"started"`
 	Finished   time.Time          `json:"finished,omitzero"`
 	Options    RunOptions         `json:"options"`
@@ -70,6 +71,7 @@ type Run struct {
 	answer  chan bool
 	done    chan struct{}
 	persist func(*Run) // saves the run (called without mu held)
+	told    bool       // a "waiting for your choice" notification went out
 }
 
 // choice is what the user picked in the Choosing phase.
@@ -156,7 +158,7 @@ func (r *Run) since(seq int) ([]Event, Phase) {
 func (r *Run) snapshot() *Run {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return &Run{ID: r.ID, User: r.User, Started: r.Started, Finished: r.Finished, Options: r.Options,
+	return &Run{ID: r.ID, User: r.User, Trigger: r.Trigger, Started: r.Started, Finished: r.Finished, Options: r.Options,
 		Phase: r.Phase, Note: r.Note, Agents: r.Agents, AppliedBy: r.AppliedBy,
 		Candidates: append([]engine.Candidate(nil), r.Candidates...),
 		Results:    append([]engine.Result(nil), r.Results...),

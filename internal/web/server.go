@@ -23,6 +23,7 @@ import (
 
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/engine"
+	"src.erdely.in/mike/arcane-update/internal/notify"
 )
 
 //go:embed templates/*.html static/*
@@ -36,6 +37,9 @@ type Config struct {
 	Base           engine.Options // timeouts, suffix… (per-run choices are overlaid)
 	Store          *Store
 	ChooseTimeout  time.Duration // how long a scanned run waits for a choice (default 1h)
+	Notify         *notify.Ntfy  // nil = no notifications
+	PublicURL      string        // e.g. https://arcane-update.example, for links in notifications
+	Schedule       *Schedule     // nil = no scheduled runs
 }
 
 // Server is the web UI.
@@ -43,12 +47,13 @@ type Server struct {
 	cfg  Config
 	tmpl *template.Template
 
-	mu     sync.Mutex
-	runs   []*Run // newest first
-	active *Run   // the run that isn't over yet, if any
-	wg     sync.WaitGroup
-	ctx    context.Context
-	stop   context.CancelFunc
+	mu      sync.Mutex
+	runs    []*Run // newest first
+	active  *Run   // the run that isn't over yet, if any
+	nextRun time.Time
+	wg      sync.WaitGroup
+	ctx     context.Context
+	stop    context.CancelFunc
 }
 
 // New loads the run history and parses the templates.
@@ -117,6 +122,9 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return s.ctx }}
 	srv.RegisterOnShutdown(s.stop) // ends event streams and the active run
+	if s.cfg.Schedule != nil {
+		go s.scheduler()
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	slog.Info("listening", "addr", addr)
@@ -175,13 +183,20 @@ type indexData struct {
 	AgentErr string
 	Opt      engine.Options
 	Sev      []string
+	Schedule *Schedule
+	NextRun  time.Time
+	Notify   string
 }
 
 var severities = []string{"critical", "high", "medium", "low", "unknown"}
 
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
-	d := indexData{User: userOf(r), Opt: s.cfg.Base, Sev: severities}
+	d := indexData{User: userOf(r), Opt: s.cfg.Base, Sev: severities, Schedule: s.cfg.Schedule}
+	if s.cfg.Notify != nil {
+		d.Notify = s.cfg.Notify.String() + " (" + string(s.cfg.Notify.When) + ")"
+	}
 	s.mu.Lock()
+	d.NextRun = s.nextRun
 	if s.active != nil {
 		d.Active = s.active.snapshot()
 	}
@@ -295,16 +310,25 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		opt.Severity = strings.Join(sev, ",")
 	}
 
-	s.mu.Lock()
-	if s.active != nil {
-		id := s.active.ID
-		s.mu.Unlock()
+	run, busy := s.begin(u.Name, opt, "")
+	if busy != nil {
 		w.WriteHeader(http.StatusConflict)
 		s.render(w, "error.html", map[string]any{"User": u, "Code": http.StatusConflict,
-			"Msg": "Another run is in progress.", "Link": "/runs/" + id})
+			"Msg": "Another run is in progress.", "Link": "/runs/" + busy.ID})
 		return
 	}
-	run := newRun(u.Name, opt, time.Now())
+	http.Redirect(w, r, "/runs/"+run.ID, http.StatusSeeOther)
+}
+
+// begin starts a run unless one is already going (then it returns that one as busy).
+func (s *Server) begin(user string, opt RunOptions, trigger string) (run, busy *Run) {
+	s.mu.Lock()
+	if s.active != nil {
+		defer s.mu.Unlock()
+		return nil, s.active
+	}
+	run = newRun(user, opt, time.Now())
+	run.Trigger = trigger
 	run.persist = s.persist
 	ctx, cancel := context.WithCancel(s.ctx)
 	run.cancel = cancel
@@ -313,9 +337,9 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(1)
 	s.mu.Unlock()
 
-	slog.Info("run started", "run", run.ID, "user", u.Name, "agents", opt.Agents)
+	slog.Info("run started", "run", run.ID, "user", user, "trigger", cmpOr(trigger, "manual"), "agents", opt.Agents)
 	go s.execute(ctx, run)
-	http.Redirect(w, r, "/runs/"+run.ID, http.StatusSeeOther)
+	return run, nil
 }
 
 // execute is a run's life: discover, wait for a choice, apply.
@@ -328,9 +352,11 @@ func (s *Server) execute(ctx context.Context, run *Run) {
 			s.active = nil
 		}
 		s.mu.Unlock()
+		s.notifyRun(run, false)
 		close(run.done)
 	}()
 	run.save()
+	scheduled := run.Trigger == TriggerSchedule
 
 	opt := s.cfg.Base
 	ro := run.Options
@@ -367,23 +393,37 @@ func (s *Server) execute(ctx context.Context, run *Run) {
 		run.setPhase(Done, fmt.Sprintf("everything is up to date across %d agent(s)", len(agents)))
 		return
 	}
-	run.Info(fmt.Sprintf("found %d update(s); choose which to apply", len(cands)))
-	run.setPhase(Choosing, "")
-
+	wait := s.cfg.ChooseTimeout
 	var ch choice
-	timer := time.NewTimer(s.cfg.ChooseTimeout)
-	defer timer.Stop()
-	select {
-	case ch = <-run.choice:
-	case <-timer.C:
-		for _, c := range cands {
-			eng.Skip(c, "not applied (nobody chose within "+s.cfg.ChooseTimeout.String()+")")
+	if scheduled && s.cfg.Schedule.Mode == ModeApply {
+		run.Info(fmt.Sprintf("found %d update(s); the schedule applies them all", len(cands)))
+		ch = choice{user: TriggerSchedule}
+		for i := range cands {
+			ch.apply = append(ch.apply, i)
 		}
-		run.setPhase(Done, "nothing applied: no choice was made in time")
-		return
-	case <-ctx.Done():
-		run.setPhase(Cancelled, "cancelled before applying")
-		return
+	} else {
+		if scheduled {
+			wait = s.cfg.Schedule.Wait
+		}
+		run.Info(fmt.Sprintf("found %d update(s); choose which to apply", len(cands)))
+		run.setPhase(Choosing, "")
+		if scheduled {
+			s.notifyRun(run, true)
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case ch = <-run.choice:
+		case <-timer.C:
+			for _, c := range cands {
+				eng.Skip(c, "not applied (nobody chose within "+wait.String()+")")
+			}
+			run.setPhase(Done, "nothing applied: no choice was made in time")
+			return
+		case <-ctx.Done():
+			run.setPhase(Cancelled, "cancelled before applying")
+			return
+		}
 	}
 
 	chosen := map[int]bool{}
