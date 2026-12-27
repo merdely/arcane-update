@@ -1,0 +1,21 @@
+{{define "top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}} · arcane-update</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+{{end}}
+{{define "header"}}<header>
+  <a href="/" class="brand">arcane-update</a>
+  <span class="user">{{.Name}}</span>
+</header>
+<main>
+{{end}}
+{{define "bottom"}}</main>
+</body>
+</html>
+{{end}}

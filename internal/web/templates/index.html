@@ -1,0 +1,57 @@
+{{template "top" "Updates"}}{{template "header" .User}}
+{{with .Active}}
+<section class="card active">
+  <h2>Run in progress</h2>
+  <p><a href="/runs/{{.ID}}">{{.ID}}</a> — <span class="phase {{.Phase}}">{{.Phase}}</span>, started by {{.User}} at {{when .Started}}</p>
+</section>
+{{else}}
+<section class="card">
+  <h2>Find updates</h2>
+  <form method="post" action="/runs">
+    <fieldset>
+      <legend>Agents</legend>
+      {{if .AgentErr}}<p class="err">{{.AgentErr}}</p>{{end}}
+      {{range .Agents}}<label><input type="checkbox" name="agent" value="{{.ID}}" checked> {{.Name}}{{if and .Status (ne .Status "online")}} <small>({{.Status}})</small>{{end}}</label>{{end}}
+      <p class="hint">Unchecking every agent means all of them.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Options</legend>
+      <label><input type="checkbox" name="refresh" value="1" {{if .Opt.Refresh}}checked{{end}}> re-check registries first</label>
+      <label><input type="checkbox" name="autopatch" value="1" {{if .Opt.AutoPatch}}checked{{end}}> scan new images and patch fixable OS vulnerabilities</label>
+      <div class="row">Patch for severities:
+        {{$sev := .Opt.Severity}}{{range .Sev}}<label><input type="checkbox" name="severity" value="{{.}}" {{if has $sev .}}checked{{end}}> {{.}}</label>{{end}}
+      </div>
+      <label>When re-patching a <code>-patched</code> image fails:
+        <select name="fallback">
+          <option value="ask" selected>ask me</option>
+          <option value="always">switch to the unpatched image</option>
+          <option value="never">stay on the old patched image</option>
+        </select>
+      </label>
+    </fieldset>
+    <p class="hint">Nothing changes until you pick updates from the list this finds.</p>
+    <button type="submit">Find updates</button>
+  </form>
+</section>
+{{end}}
+<section>
+  <h2>History</h2>
+  {{if .Runs}}
+  <table class="runs">
+    <thead><tr><th>Run</th><th>By</th><th>Phase</th><th>Found</th><th>✔</th><th>!</th><th>✗</th><th>Note</th></tr></thead>
+    <tbody>
+    {{range .Runs}}{{$n := .Counts}}
+      <tr>
+        <td><a href="/runs/{{.ID}}">{{when .Started}}</a></td>
+        <td>{{.User}}{{if and .AppliedBy (ne .AppliedBy .User)}} / {{.AppliedBy}}{{end}}</td>
+        <td><span class="phase {{.Phase}}">{{.Phase}}</span></td>
+        <td>{{len .Candidates}}</td>
+        <td>{{cnt $n "ok"}}</td><td>{{cnt $n "warn"}}</td><td>{{cnt $n "fail"}}</td>
+        <td>{{.Note}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="hint">No runs yet.</p>{{end}}
+</section>
+{{template "bottom"}}

@@ -20,9 +20,42 @@ the run log to `~/.local/state/arcane-update/last-run.tsv`. Run either with `-h`
 for the options.
 
 The Go version needs Arcane v3 (`/api/agents/…` routes). Its code is split into
-`internal/arcane` (REST client), `internal/engine` (discover → apply, shared with
-the planned web UI), `internal/compose` and `internal/imageref` (compose rewriting
-and image-ref matching), and `internal/cli` (the terminal front end).
+`internal/arcane` (REST client), `internal/engine` (discover → apply, shared by
+both front ends), `internal/compose` and `internal/imageref` (compose rewriting
+and image-ref matching), `internal/cli` (the terminal front end) and `internal/web`
+(the web UI).
+
+## Web UI
+
+`arcane-update serve` does the same from a browser: pick agents and options, watch
+the scan live, tick the updates to apply (or finish without changes, which is the
+web's dry run), answer the patch-fallback question if one comes up, and cancel at
+any point. Only one run happens at a time; anyone allowed in can watch it. Past runs
+are kept in `~/.local/state/arcane-update/runs/` (`--state-dir`), and each run's
+`/runs/<id>/json` has the full record. A run that finds updates and gets no choice
+within an hour ends without applying anything.
+
+It has no login of its own. Run it behind a reverse proxy that authenticates users
+with OIDC through forward-auth (Authelia, Authentik, oauth2-proxy, …) and passes
+the user in `Remote-User` (and groups in `Remote-Groups`). Then:
+
+- `--trusted-proxies` (default `127.0.0.1,::1`) lists the proxy's addresses. The
+  user header is only believed on connections from them; anything else gets a 403.
+  Don't publish the port anywhere the proxy isn't the only way in.
+- `--allow-users` / `--allow-groups` say who may use it (`--allow-any-user` lets in
+  everyone the proxy authenticated). One of them is required.
+- The proxy must never pass on a `Remote-User`/`Remote-Groups` header sent by the
+  client: it has to drop them, or overwrite them with the auth server's answer.
+- POSTs from other sites are refused (Go's `http.CrossOriginProtection`); add
+  `--trusted-origin` only if the proxy rewrites the Host header.
+
+```sh
+ARCANE_UPDATE_ALLOW_GROUPS=admins ARCANE_UPDATE_TRUSTED_PROXIES=172.18.0.0/16 \
+  ./arcane-update serve --listen :8080
+```
+
+`/healthz` answers without auth for container health checks. Every flag can also
+be set as `ARCANE_UPDATE_<FLAG>`; see `arcane-update serve --help`.
 
 ## Vulnerability patching
 

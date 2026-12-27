@@ -1,0 +1,81 @@
+{{template "top" .Run.ID}}{{template "header" .User}}
+{{$r := .Run}}
+<section class="card">
+  <h1>Run {{$r.ID}} <span class="phase {{$r.Phase}}">{{$r.Phase}}</span></h1>
+  <p>Started by {{$r.User}} at {{when $r.Started}}{{if not $r.Finished.IsZero}}, finished {{when $r.Finished}} ({{took $r.Started $r.Finished}}){{end}}.
+     {{if $r.AppliedBy}}Applied by {{$r.AppliedBy}}.{{end}}</p>
+  <p class="hint">Agents: {{if $r.Agents}}{{join $r.Agents ", "}}{{else if $r.Options.Agents}}{{join $r.Options.Agents ", "}}{{else}}all{{end}} ·
+     re-check registries: {{if $r.Options.Refresh}}yes{{else}}no{{end}} ·
+     auto-patch: {{if $r.Options.AutoPatch}}yes{{if $r.Options.Severity}} ({{$r.Options.Severity}}){{end}}{{else}}no{{end}} ·
+     fallback: {{$r.Options.Fallback}}</p>
+  {{with $r.Note}}<p><strong>{{.}}</strong></p>{{end}}
+  {{if not $r.Phase.Final}}
+  <form method="post" action="/runs/{{$r.ID}}/cancel" class="inline"><button class="danger" type="submit">Cancel run</button></form>
+  {{end}}
+</section>
+
+{{with $r.Question}}
+<section class="card ask">
+  <h2>Question</h2>
+  <p>{{.}}</p>
+  <form method="post" action="/runs/{{$r.ID}}/answer" class="inline">
+    <button type="submit" name="answer" value="yes">Yes</button>
+    <button type="submit" name="answer" value="no" class="secondary">No</button>
+  </form>
+</section>
+{{end}}
+
+{{if eq $r.Phase "choosing"}}
+<section class="card">
+  <h2>Found {{len $r.Candidates}} update(s)</h2>
+  <form method="post" action="/runs/{{$r.ID}}/apply">
+    <table class="cands">
+      <thead><tr><th><input type="checkbox" id="all" checked title="all"></th><th>Agent</th><th>Kind</th><th>Image</th><th>Update</th><th>Containers</th></tr></thead>
+      <tbody>
+      {{range $i, $c := $r.Candidates}}
+        <tr>
+          <td><input type="checkbox" name="c" value="{{$i}}" checked></td>
+          <td>{{$c.AgentName}}</td><td>{{$c.Kind}}</td><td><code>{{$c.Image}}</code></td><td>{{$c.Info}}</td><td>{{conts $c.Containers}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+    {{if $r.Options.AutoPatch}}<p class="hint">Each new image is scanned; compose services with fixable OS vulnerabilities get a Copacetic-patched image (compose switched, project redeployed).</p>{{end}}
+    <button type="submit" name="action" value="apply">Apply selected</button>
+    <button type="submit" name="action" value="finish" class="secondary">Finish without changes</button>
+  </form>
+</section>
+{{else if $r.Candidates}}
+<section class="card">
+  <h2>Updates found</h2>
+  <table class="cands">
+    <thead><tr><th>#</th><th>Agent</th><th>Kind</th><th>Image</th><th>Update</th><th>Containers</th></tr></thead>
+    <tbody>
+    {{range $i, $c := $r.Candidates}}
+      <tr><td>{{inc $i}}</td><td>{{$c.AgentName}}</td><td>{{$c.Kind}}</td><td><code>{{$c.Image}}</code></td><td>{{$c.Info}}</td><td>{{conts $c.Containers}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+{{end}}
+
+{{if $r.Phase.Final}}{{if .Sorted}}
+<section class="card">
+  <h2>Summary</h2>
+  <p class="counts">✔ {{cnt .Counts "ok"}} done · ! {{cnt .Counts "warn"}} warnings · ⏭ {{cnt .Counts "skip"}} skipped · ✗ {{cnt .Counts "fail"}} failed</p>
+  <table class="results">
+    <tbody>
+    {{range .Sorted}}<tr class="{{.Status}}"><td>{{icon .Status}}</td><td>{{.Agent}}</td><td><code>{{.Target}}</code></td><td>{{.Detail}}</td></tr>{{end}}
+    </tbody>
+  </table>
+</section>
+{{end}}{{end}}
+
+<section>
+  <h2>Log</h2>
+  <ol id="log" class="log" data-last="{{.Last}}"{{if not $r.Phase.Final}} data-events="{{.Events}}"{{end}}>
+  {{range $r.Events}}{{if ne .Kind "phase"}}<li class="{{.Kind}}" data-seq="{{.Seq}}"{{if .Ref}} data-ref="{{.Ref}}"{{end}}><time>{{.Time.Local.Format "15:04:05"}}</time> {{if .Result}}{{icon .Result.Status}} [{{.Result.Agent}}] {{end}}{{.Text}}</li>{{end}}{{end}}
+  </ol>
+</section>
+<p><a href="/">← all runs</a> · <a href="/runs/{{$r.ID}}/json">JSON</a></p>
+{{template "bottom"}}

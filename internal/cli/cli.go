@@ -27,6 +27,7 @@ import (
 )
 
 const usageText = `usage: arcane-update [options]
+       arcane-update serve [options]   (web UI; see arcane-update serve --help)
 
   -n, --dry-run        find updates and show the plan, change nothing
   -y, --yes            no prompts: update everything found, auto-fallback on failed patches
@@ -152,6 +153,31 @@ func envSeconds(name string, def time.Duration) time.Duration {
 	return def
 }
 
+// EnvOptions are the engine defaults adjusted by the environment (ARCANE_PATCH_SUFFIX,
+// PATCH_SEVERITY, SCAN_TIMEOUT, PATCH_TIMEOUT, POLL_INTERVAL); shared with serve.
+func EnvOptions() engine.Options {
+	opt := engine.DefaultOptions()
+	opt.Suffix = cmpOr(os.Getenv("ARCANE_PATCH_SUFFIX"), "patched")
+	opt.Severity = os.Getenv("PATCH_SEVERITY")
+	opt.ScanTimeout = envSeconds("SCAN_TIMEOUT", opt.ScanTimeout)
+	opt.PatchTimeout = envSeconds("PATCH_TIMEOUT", opt.PatchTimeout)
+	opt.PollInterval = envSeconds("POLL_INTERVAL", opt.PollInterval)
+	return opt
+}
+
+// StateDir is $XDG_STATE_HOME/arcane-update (~/.local/state/arcane-update).
+func StateDir() (string, error) {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "arcane-update"), nil
+}
+
 // Run is the command line; it returns the exit code (0 ok, 1 error, 2 something
 // failed, 130 cancelled).
 func Run(args []string) int {
@@ -178,14 +204,10 @@ func Run(args []string) int {
 		c.DebugDir = f.debugDir
 	}
 
-	opt := engine.DefaultOptions()
+	opt := EnvOptions()
 	opt.Refresh = !f.noRefresh
 	opt.AutoPatch = !f.noAutoPatch
-	opt.Suffix = cmpOr(os.Getenv("ARCANE_PATCH_SUFFIX"), "patched")
 	opt.Severity = f.severity
-	opt.ScanTimeout = envSeconds("SCAN_TIMEOUT", opt.ScanTimeout)
-	opt.PatchTimeout = envSeconds("PATCH_TIMEOUT", opt.PatchTimeout)
-	opt.PollInterval = envSeconds("POLL_INTERVAL", opt.PollInterval)
 	switch {
 	case f.noFallback:
 		opt.Fallback = engine.FallbackNever
@@ -345,15 +367,10 @@ func finish(eng *engine.Engine, ui *termUI) int {
 
 // saveLog writes the results as last-run.tsv in the state dir (same format as the script).
 func saveLog(res []engine.Result) (string, error) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(home, ".local", "state")
+	dir, err := StateDir()
+	if err != nil {
+		return "", err
 	}
-	dir = filepath.Join(dir, "arcane-update")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}

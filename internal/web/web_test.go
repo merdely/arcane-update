@@ -1,0 +1,462 @@
+package web
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"src.erdely.in/mike/arcane-update/internal/arcane"
+	"src.erdely.in/mike/arcane-update/internal/engine"
+)
+
+// fakeArcane is a tiny Arcane: one agent with one standalone container that has an
+// update. (The engine's own tests cover the update logic; these cover the web.)
+type fakeArcane struct {
+	mu      sync.Mutex
+	imageID string // what the container runs
+	updated int
+}
+
+func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := func(v any) { _ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": v}) }
+	p := strings.TrimPrefix(r.URL.Path, "/api")
+	cont := func() map[string]any {
+		m := map[string]any{"id": strings.Repeat("c", 64), "names": []string{"/app"}, "image": "docker.io/x/app:1",
+			"imageId": f.imageID, "state": "running"}
+		if f.imageID == "sha256:old" {
+			m["updateInfo"] = map[string]any{"hasUpdate": true, "currentVersion": "1.0", "latestVersion": "1.1"}
+		}
+		return m
+	}
+	switch {
+	case p == "/agents":
+		out([]map[string]any{{"id": "j1", "name": "jupiter", "enabled": true}})
+	case p == "/agents/j1/containers":
+		if r.URL.Query().Get("updates") == "has_update" && f.imageID != "sha256:old" {
+			out([]any{})
+			return
+		}
+		out([]any{cont()})
+	case strings.HasPrefix(p, "/agents/j1/containers/") && strings.HasSuffix(p, "/update"):
+		f.imageID, f.updated = "sha256:new", f.updated+1
+		out(arcane.UpdaterResult{Updated: 1})
+	case strings.HasPrefix(p, "/agents/j1/containers/"):
+		out(cont())
+	case p == "/agents/j1/projects", p == "/agents/j1/images/patches":
+		out([]any{})
+	case p == "/agents/j1/images":
+		out([]map[string]any{{"id": f.imageID, "repoTags": []string{"x/app:1"}}})
+	case p == "/agents/j1/images/updates/check":
+		out(map[string]any{})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+type handlerTransport struct{ h http.Handler }
+
+func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
+const proxyAddr = "192.0.2.10:4000" // the forward-auth proxy
+
+type harness struct {
+	t     *testing.T
+	s     *Server
+	h     http.Handler
+	fake  *fakeArcane
+	state string
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	fake := &fakeArcane{imageID: "sha256:old"}
+	dir := t.TempDir()
+	store, err := OpenStore(dir, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := engine.DefaultOptions()
+	opt.PollInterval = time.Millisecond
+	s, err := New(Config{
+		Auth: Auth{Trusted: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")}, UserHeader: "Remote-User",
+			GroupsHeader: "Remote-Groups", Users: []string{"alice"}, Groups: []string{"arcane admins"}},
+		NewClient: func() *arcane.Client {
+			c := arcane.New("http://arcane.test", "k")
+			c.HTTP = &http.Client{Transport: handlerTransport{fake}}
+			return c
+		},
+		Base: opt, Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Wait(5 * time.Second) })
+	return &harness{t: t, s: s, h: h, fake: fake, state: dir}
+}
+
+// do sends a request as alice through the proxy (same-origin for POSTs).
+func (hs *harness) do(method, path string, form url.Values, hdr ...string) *httptest.ResponseRecorder {
+	var body *strings.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	} else {
+		body = strings.NewReader("")
+	}
+	r := httptest.NewRequest(method, "https://arcane-update.example"+path, body)
+	r.RemoteAddr = proxyAddr
+	r.Header.Set("Remote-User", "alice")
+	if form != nil {
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if method == http.MethodPost {
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+	for i := 0; i+1 < len(hdr); i += 2 {
+		if hdr[i+1] == "" {
+			r.Header.Del(hdr[i])
+		} else {
+			r.Header.Set(hdr[i], hdr[i+1])
+		}
+	}
+	w := httptest.NewRecorder()
+	hs.h.ServeHTTP(w, r)
+	return w
+}
+
+func (hs *harness) start() *Run {
+	hs.t.Helper()
+	w := hs.do("POST", "/runs", url.Values{"refresh": {"1"}, "fallback": {"ask"}})
+	if w.Code != http.StatusSeeOther {
+		hs.t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	run := hs.s.find(strings.TrimPrefix(w.Header().Get("Location"), "/runs/"))
+	if run == nil {
+		hs.t.Fatalf("no run at %s", w.Header().Get("Location"))
+	}
+	return run
+}
+
+func waitPhase(t *testing.T, r *Run, want ...Phase) Phase {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ph := r.snapshot().Phase
+		for _, p := range want {
+			if ph == p {
+				return ph
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	snap := r.snapshot()
+	for _, e := range snap.Events {
+		t.Log(e.Kind, e.Text)
+	}
+	t.Fatalf("phase %s, want %v", snap.Phase, want)
+	return ""
+}
+
+func waitOver(t *testing.T, r *Run) {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not finish")
+	}
+}
+
+func TestAuth(t *testing.T) {
+	hs := newHarness(t)
+	for _, tc := range []struct {
+		name string
+		hdr  []string
+		code int
+	}{
+		{"allowed user", nil, 200},
+		{"no user header", []string{"Remote-User", ""}, 401},
+		{"user not allowed", []string{"Remote-User", "mallory"}, 403},
+		{"allowed group (Authentik style)", []string{"Remote-User", "bob", "Remote-Groups", "users|arcane admins"}, 200},
+		{"other groups", []string{"Remote-User", "bob", "Remote-Groups", "users,admins"}, 403},
+	} {
+		if w := hs.do("GET", "/", nil, tc.hdr...); w.Code != tc.code {
+			t.Errorf("%s: %d, want %d: %s", tc.name, w.Code, tc.code, w.Body)
+		}
+	}
+
+	// headers from anywhere but the proxy aren't believed
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "198.51.100.7:5555"
+	r.Header.Set("Remote-User", "alice")
+	w := httptest.NewRecorder()
+	hs.h.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Errorf("untrusted source: %d", w.Code)
+	}
+
+	// health checks need no auth
+	r = httptest.NewRequest("GET", "/healthz", nil)
+	r.RemoteAddr = "198.51.100.7:5555"
+	w = httptest.NewRecorder()
+	hs.h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Errorf("healthz: %d", w.Code)
+	}
+}
+
+func TestCrossSitePostRejected(t *testing.T) {
+	hs := newHarness(t)
+	w := hs.do("POST", "/runs", url.Values{"fallback": {"ask"}}, "Sec-Fetch-Site", "cross-site")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST: %d", w.Code)
+	}
+	if len(hs.s.runs) != 0 {
+		t.Fatal("cross-site POST started a run")
+	}
+}
+
+func TestNoSeverityWithAutoPatch(t *testing.T) {
+	hs := newHarness(t)
+	if w := hs.do("POST", "/runs", url.Values{"fallback": {"ask"}, "autopatch": {"1"}}); w.Code != 400 {
+		t.Fatalf("auto-patch with no severities: %d", w.Code)
+	}
+	w := hs.do("POST", "/runs", url.Values{"fallback": {"ask"}, "autopatch": {"1"}, "severity": {"critical", "high"}})
+	run := hs.s.find(strings.TrimPrefix(w.Header().Get("Location"), "/runs/"))
+	if run == nil || run.snapshot().Options.Severity != "critical,high" {
+		t.Fatalf("severity not passed on: %d", w.Code)
+	}
+	run.Cancel()
+	waitOver(t, run)
+}
+
+func TestScanChooseApply(t *testing.T) {
+	hs := newHarness(t)
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+
+	page := hs.do("GET", "/runs/"+run.ID, nil).Body.String()
+	for _, want := range []string{"docker.io/x/app:1", "1.0 → 1.1", `name="c" value="0"`, "Apply selected"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("choice page lacks %q", want)
+		}
+	}
+	// only one run at a time
+	if w := hs.do("POST", "/runs", url.Values{"fallback": {"ask"}}); w.Code != http.StatusConflict {
+		t.Errorf("second run: %d", w.Code)
+	}
+	if w := hs.do("POST", "/runs", url.Values{"fallback": {"ask"}}); !strings.Contains(w.Body.String(), `href="/runs/`+run.ID+`"`) {
+		t.Error("conflict page doesn't link the active run")
+	}
+	if w := hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"apply"}, "c": {"7"}}); w.Code != 400 {
+		t.Errorf("out-of-range pick: %d", w.Code)
+	}
+
+	if w := hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"apply"}, "c": {"0"}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("apply: %d %s", w.Code, w.Body)
+	}
+	waitOver(t, run)
+	snap := run.snapshot()
+	if snap.Phase != Done || snap.AppliedBy != "alice" {
+		t.Fatalf("phase %s, applied by %q", snap.Phase, snap.AppliedBy)
+	}
+	if n := snap.Counts(); n[engine.OK] != 1 || n[engine.Fail] != 0 || hs.fake.updated != 1 {
+		t.Fatalf("results %+v, updates %d", snap.Results, hs.fake.updated)
+	}
+	page = hs.do("GET", "/runs/"+run.ID, nil).Body.String()
+	if !strings.Contains(page, "Summary") || strings.Contains(page, "Cancel run") {
+		t.Error("finished page should show the summary and no cancel button")
+	}
+
+	// a new run may start now, and the history survives a restart
+	if w := hs.do("GET", "/", nil); !strings.Contains(w.Body.String(), "Find updates") {
+		t.Error("index doesn't offer a new run")
+	}
+	store, _ := OpenStore(hs.state, 10)
+	runs, err := store.Load()
+	if err != nil || len(runs) != 1 || runs[0].ID != run.ID || runs[0].Phase != Done || len(runs[0].Results) != 1 {
+		t.Fatalf("saved runs: %v %+v", err, runs)
+	}
+}
+
+func TestFinishWithoutChanges(t *testing.T) {
+	hs := newHarness(t)
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+	hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"finish"}, "c": {"0"}})
+	waitOver(t, run)
+	snap := run.snapshot()
+	if snap.Phase != Done || hs.fake.updated != 0 {
+		t.Fatalf("phase %s, updates %d", snap.Phase, hs.fake.updated)
+	}
+	if len(snap.Results) != 1 || snap.Results[0].Detail != "ignored by alice" {
+		t.Fatalf("results %+v", snap.Results)
+	}
+}
+
+func TestCancelWhileChoosing(t *testing.T) {
+	hs := newHarness(t)
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+	hs.do("POST", "/runs/"+run.ID+"/cancel", nil)
+	waitOver(t, run)
+	if ph := run.snapshot().Phase; ph != Cancelled || hs.fake.updated != 0 {
+		t.Fatalf("phase %s, updates %d", ph, hs.fake.updated)
+	}
+}
+
+func TestChoiceTimeout(t *testing.T) {
+	hs := newHarness(t)
+	hs.s.cfg.ChooseTimeout = 20 * time.Millisecond
+	run := hs.start()
+	waitOver(t, run)
+	snap := run.snapshot()
+	if snap.Phase != Done || hs.fake.updated != 0 || !strings.Contains(snap.Note, "no choice") {
+		t.Fatalf("phase %s note %q updates %d", snap.Phase, snap.Note, hs.fake.updated)
+	}
+}
+
+func TestConfirmInBrowser(t *testing.T) {
+	hs := newHarness(t)
+	run := newRun("alice", RunOptions{}, time.Now())
+	hs.s.mu.Lock()
+	hs.s.runs = append(hs.s.runs, run)
+	hs.s.mu.Unlock()
+
+	got := make(chan bool)
+	go func() { got <- run.Confirm(context.Background(), "Switch to unpatched?") }()
+	deadline := time.Now().Add(5 * time.Second)
+	for run.snapshot().Question == "" && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	page := hs.do("GET", "/runs/"+run.ID, nil).Body.String()
+	if !strings.Contains(page, "Switch to unpatched?") || !strings.Contains(page, `value="yes"`) {
+		t.Fatal("question not shown")
+	}
+	if w := hs.do("POST", "/runs/"+run.ID+"/answer", url.Values{"answer": {"yes"}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("answer: %d", w.Code)
+	}
+	if !<-got {
+		t.Fatal("Confirm returned no")
+	}
+	if w := hs.do("POST", "/runs/"+run.ID+"/answer", url.Values{"answer": {"no"}}); w.Code != http.StatusConflict {
+		t.Fatalf("answer with no question: %d", w.Code)
+	}
+
+	// a cancelled run stops waiting (and says no)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { got <- run.Confirm(ctx, "again?") }()
+	cancel()
+	if <-got {
+		t.Fatal("cancelled Confirm returned yes")
+	}
+}
+
+func TestEventStream(t *testing.T) {
+	hs := newHarness(t)
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+	hs.do("POST", "/runs/"+run.ID+"/apply", url.Values{"action": {"apply"}, "c": {"0"}})
+	waitOver(t, run)
+
+	all := run.snapshot().Events
+	w := hs.do("GET", "/runs/"+run.ID+"/events?after=2", nil)
+	if ct := w.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content type %q", ct)
+	}
+	var seqs []int
+	end := false
+	sc := bufio.NewScanner(w.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "event: end" {
+			end = true
+		}
+		if d, ok := strings.CutPrefix(line, "data: "); ok && !end {
+			var e Event
+			if err := json.Unmarshal([]byte(d), &e); err != nil {
+				t.Fatal(err)
+			}
+			seqs = append(seqs, e.Seq)
+		}
+	}
+	if !end || len(seqs) != len(all)-2 || seqs[0] != 3 {
+		t.Fatalf("streamed %v (end %v) of %d events", seqs, end, len(all))
+	}
+	// Last-Event-ID wins (browser reconnect)
+	w = hs.do("GET", "/runs/"+run.ID+"/events?after=0", nil, "Last-Event-ID", "5")
+	if !strings.Contains(w.Body.String(), "id: 6\n") || strings.Contains(w.Body.String(), "id: 5\n") {
+		t.Fatal("Last-Event-ID ignored")
+	}
+}
+
+func TestInterruptedRunsAreCancelledOnLoad(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := OpenStore(dir, 2)
+	for i, ph := range []Phase{Done, Applying, Done} {
+		r := newRun("alice", RunOptions{}, time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC))
+		r.Phase = ph
+		if err := store.Save(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || runs[1].Phase != Cancelled || runs[1].Note == "" {
+		t.Fatalf("loaded %+v", runs)
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "runs", "*.json")); len(files) != 2 {
+		t.Fatalf("pruning left %d files", len(files))
+	}
+}
+
+func TestAuthConfig(t *testing.T) {
+	base := serveFlags{trusted: "10.0.0.0/8, 172.30.0.5", userHeader: "Remote-User"}
+	if _, err := authFrom(base); err == nil {
+		t.Error("no allow-list accepted")
+	}
+	f := base
+	f.groups = "arcane admins,ops"
+	a, err := authFrom(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Trusted) != 2 || !a.trusted("172.30.0.5:1") || !a.trusted("[::ffff:10.1.2.3]:1") || a.trusted("172.30.0.6:1") {
+		t.Errorf("trusted %v", a.Trusted)
+	}
+	if len(a.Groups) != 2 || a.Groups[0] != "arcane admins" {
+		t.Errorf("groups %q", a.Groups)
+	}
+	f.trusted = "nonsense"
+	if _, err := authFrom(f); err == nil {
+		t.Error("bad CIDR accepted")
+	}
+}
+
+func TestMain(m *testing.M) {
+	os.Setenv("TZ", "UTC")
+	os.Exit(m.Run())
+}
