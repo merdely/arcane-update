@@ -12,25 +12,54 @@ import (
 	"src.erdely.in/mike/arcane-update/internal/imageref"
 )
 
-// imageID is the ID of the local image tagged ref ("" if there is none).
+// imageID is the ID of the local image tagged ref ("" if there is none). Arcane's image
+// search doesn't match full references (docker.io/postgres:19-alpine finds nothing), so
+// the agent's whole image list is read and matched here instead.
 func (e *Engine) imageID(ctx context.Context, eid, ref string) string {
-	for _, term := range []string{ref, imageref.Repo(ref), imageref.Name(ref)} {
-		imgs, err := e.C.Images(ctx, eid, term)
-		if err != nil {
-			continue
-		}
-		for _, im := range imgs {
-			for _, t := range im.RepoTags {
-				if imageref.Equal(t, ref) {
-					return im.ID
-				}
-			}
-			if im.Repo != "" && im.Tag != "" && imageref.Equal(im.Repo+":"+im.Tag, ref) {
+	imgs, err := e.images(ctx, eid)
+	if err != nil {
+		return ""
+	}
+	for _, im := range imgs {
+		for _, t := range im.RepoTags {
+			if imageref.Equal(t, ref) {
 				return im.ID
 			}
 		}
+		if im.Repo != "" && im.Tag != "" && imageref.Equal(im.Repo+":"+im.Tag, ref) {
+			return im.ID
+		}
 	}
 	return ""
+}
+
+// images lists the agent's local images: from the snapshot taken for discovery when
+// there is one (nothing pulls or tags images then), otherwise fresh, since updates,
+// pulls and patches move tags.
+func (e *Engine) images(ctx context.Context, eid string) ([]arcane.Image, error) {
+	e.mu.Lock()
+	imgs, ok := e.imgSnap[eid]
+	e.mu.Unlock()
+	if ok {
+		return imgs, nil
+	}
+	return e.C.Images(ctx, eid, "")
+}
+
+// snapshotImages caches the agent's image list until the returned func is called.
+func (e *Engine) snapshotImages(ctx context.Context, eid string) func() {
+	imgs, err := e.C.Images(ctx, eid, "")
+	if err != nil {
+		return func() {}
+	}
+	e.mu.Lock()
+	e.imgSnap[eid] = imgs
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		delete(e.imgSnap, eid)
+		e.mu.Unlock()
+	}
 }
 
 // patchRecords lists completed patches that produced pref, newest first (server order:

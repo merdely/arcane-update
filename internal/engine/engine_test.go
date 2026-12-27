@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -314,5 +315,35 @@ func TestCancelledRunReportsQueuedDeploys(t *testing.T) {
 	find(t, e.Results(), Warn, absRef, "abs: compose switched (patch), but not deployed: run cancelled (deploy abs by hand)")
 	if len(f.deploys) != 0 {
 		t.Errorf("deployed after cancel: %v", f.deploys)
+	}
+}
+
+// Discovery reads each agent's image list once and matches references locally
+// (Arcane's search doesn't match full references).
+func TestDiscoverListsImagesOnce(t *testing.T) {
+	f := standard(t, false)
+	c := arcane.New("http://arcane.test", "k")
+	c.HTTP = &http.Client{Transport: handlerTransport{f}}
+	e := New(c, opts(), &testUI{})
+	ctx := context.Background()
+	agents, err := e.AgentList(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cands := e.Discover(ctx, agents)
+	if len(cands) != 2 {
+		t.Fatalf("got %d candidates, want 2: %+v", len(cands), cands)
+	}
+	n := 0
+	for _, call := range f.calls {
+		if strings.HasSuffix(call, "/images") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("image list fetched %d times during discovery, want 1: %v", n, f.calls)
+	}
+	if len(e.imgSnap) != 0 {
+		t.Error("image snapshot kept after discovery")
 	}
 }

@@ -115,6 +115,7 @@ type Engine struct {
 	patchAPI bool
 	projects map[string][]arcane.Project // per agent
 	queue    deployQueue
+	imgSnap  map[string][]arcane.Image // per agent, during discovery
 }
 
 // New returns an engine. Zero option values fall back to the defaults.
@@ -134,7 +135,8 @@ func New(c *arcane.Client, opt Options, ui UI) *Engine {
 			*p.v = *p.def
 		}
 	}
-	return &Engine{C: c, Opt: opt, UI: ui, projects: map[string][]arcane.Project{}}
+	return &Engine{C: c, Opt: opt, UI: ui, projects: map[string][]arcane.Project{},
+		imgSnap: map[string][]arcane.Image{}}
 }
 
 // Results returns every result recorded so far.

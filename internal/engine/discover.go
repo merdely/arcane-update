@@ -69,6 +69,7 @@ func (e *Engine) discoverAgent(ctx context.Context, a arcane.Agent) []Candidate 
 		e.record(Fail, en, "(agent)", "could not list containers: "+errText(err, 200))
 		return nil
 	}
+	defer e.snapshotImages(ctx, eid)()
 	ul, _ := e.C.Containers(ctx, eid, true)
 	pl, _ := e.C.Projects(ctx, eid)
 	e.projects[eid] = pl
