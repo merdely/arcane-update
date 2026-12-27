@@ -1,6 +1,28 @@
 # Arcane Update
 
-A script that uses arcane-cli to update both patched and un-patched containers
+Updates both patched and un-patched containers across every Arcane agent.
+
+There are two versions with the same flags and behaviour:
+
+- `arcane-update` — Go, talks to Arcane's REST API directly (no arcane-cli, jq,
+  curl or gum needed). Build it with:
+
+  ```sh
+  go build -o arcane-update ./cmd/arcane-update
+  go test ./...
+  ```
+
+- `arcane-update.sh` — the original bash script (needs arcane-cli, jq, curl, gum).
+
+Both read the server URL and API key from `ARCANE_URL` / `ARCANE_API_KEY` (or
+`ARCANE_TOKEN`), falling back to arcane-cli's `~/.config/arcanecli.yml`, and write
+the run log to `~/.local/state/arcane-update/last-run.tsv`. Run either with `-h`
+for the options.
+
+The Go version needs Arcane v3 (`/api/agents/…` routes). Its code is split into
+`internal/arcane` (REST client), `internal/engine` (discover → apply, shared with
+the planned web UI), `internal/compose` and `internal/imageref` (compose rewriting
+and image-ref matching), and `internal/cli` (the terminal front end).
 
 ## Vulnerability patching
 

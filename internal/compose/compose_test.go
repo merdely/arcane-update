@@ -1,0 +1,36 @@
+package compose
+
+import "testing"
+
+func TestRetarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, from string
+		mode           Mode
+		want           string
+		n              int
+	}{
+		{"plain", "    image: nginx:1.25\n", "docker.io/library/nginx:1.25", Patch, "    image: nginx:1.25-patched\n", 1},
+		{"implicit latest", "  image: advplyr/audiobookshelf\n", "docker.io/advplyr/audiobookshelf:latest", Patch, "  image: advplyr/audiobookshelf:latest-patched\n", 1},
+		{"quotes and comment kept", "  image: \"ghcr.io/foo/bar:1.0\"   # keep me\n", "ghcr.io/foo/bar:1.0", Patch, "  image: \"ghcr.io/foo/bar:1.0-patched\"   # keep me\n", 1},
+		{"unpatch", "  image: 'ghcr.io/foo/bar:1.0-patched'\n", "ghcr.io/foo/bar:1.0-patched", Unpatch, "  image: 'ghcr.io/foo/bar:1.0'\n", 1},
+		{"other images untouched", "  a:\n    image: postgres:16\n  b:\n    image: redis\n", "nginx", Patch, "  a:\n    image: postgres:16\n  b:\n    image: redis\n", 0},
+		{"tag prefix is not a match", "  image: repo:1\n", "repo:10", Patch, "  image: repo:1\n", 0},
+		{"registry port", "  image: reg:5000/app:2\n", "reg:5000/app:2", Patch, "  image: reg:5000/app:2-patched\n", 1},
+		{"two services", "  a:\n    image: x/y\n  b:\n    image: docker.io/x/y:latest\n", "x/y:latest", Patch,
+			"  a:\n    image: x/y:latest-patched\n  b:\n    image: docker.io/x/y:latest-patched\n", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, n := Retarget(tc.in, tc.from, tc.mode, "patched")
+			if got != tc.want || n != tc.n {
+				t.Errorf("got %q (%d), want %q (%d)", got, n, tc.want, tc.n)
+			}
+		})
+	}
+}
+
+func TestImageLines(t *testing.T) {
+	got := ImageLines("services:\n  a:\n    image: ${IMG}\n  b:\n    image: postgres:16 # db\n")
+	if len(got) != 2 || got[0] != "${IMG}" || got[1] != "postgres:16 # db" {
+		t.Errorf("got %q", got)
+	}
+}
