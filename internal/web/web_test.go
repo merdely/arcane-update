@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -677,5 +678,29 @@ func TestScheduleFlags(t *testing.T) {
 	f.scheduleMode, f.scheduleFall = "plan", "ask"
 	if _, err := scheduleFrom(f, engine.DefaultOptions()); err != nil {
 		t.Errorf("plan mode with ask: %v", err)
+	}
+}
+
+// Every serve flag (and its ARCANE_UPDATE_ variable) is in the man page.
+func TestManPageCoversServe(t *testing.T) {
+	b, err := os.ReadFile("../../man/arcane-update.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	man := strings.ReplaceAll(string(b), `\-`, "-")
+	for _, fl := range regexp.MustCompile(`--[a-z][a-z-]+`).FindAllString(serveUsage, -1) {
+		if fl == "--help" {
+			continue
+		}
+		v := "ARCANE_UPDATE_" + strings.ToUpper(strings.ReplaceAll(fl[2:], "-", "_"))
+		if !strings.Contains(man, fl) {
+			t.Errorf("man page lacks %s", fl)
+		}
+		if strings.HasPrefix(fl, "--ntfy-") {
+			continue // documented as ARCANE_UPDATE_NTFY_TOPIC etc., same names
+		}
+		if !strings.Contains(man, v) {
+			t.Errorf("man page lacks %s", v)
+		}
 	}
 }

@@ -2,13 +2,14 @@
 
 BIN     ?= arcane-update
 PREFIX  ?= $(HOME)/.local
+MANDIR  ?= $(PREFIX)/share/man
 GO      ?= go
 LISTEN  ?= 127.0.0.1:8080
 ARGS    ?=
 IMAGE   ?= arcane-update:latest
 
 .DEFAULT_GOAL := build
-.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth install uninstall docker clean
+.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth man install uninstall docker clean
 
 help: ## list targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-13s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -42,12 +43,16 @@ serve: build ## web UI behind forward-auth (set ARCANE_UPDATE_ALLOW_* etc.; ARGS
 serve-noauth: build ## web UI with NO authentication on $(LISTEN), for testing
 	./$(BIN) serve --no-auth --no-auth-user "$${USER:-tester}" --listen $(LISTEN) $(ARGS)
 
-install: build ## install to $(PREFIX)/bin
-	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
+man: ## read the man page
+	man ./man/arcane-update.1
 
-uninstall: ## remove $(PREFIX)/bin/$(BIN)
-	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN)
+install: build ## install to $(PREFIX)/bin and the man page to $(MANDIR)/man1
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(MANDIR)/man1
+	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	install -m 0644 man/arcane-update.1 $(DESTDIR)$(MANDIR)/man1/arcane-update.1
+
+uninstall: ## remove what install installed
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN) $(DESTDIR)$(MANDIR)/man1/arcane-update.1
 
 docker: ## build the container image $(IMAGE)
 	docker build -t $(IMAGE) .

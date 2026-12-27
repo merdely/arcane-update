@@ -1,0 +1,485 @@
+.\" arcane-update(1) -- see README.md for the longer story.
+.TH ARCANE-UPDATE 1 "December 2026" "arcane-update" "User Commands"
+.SH NAME
+arcane-update \- update and patch containers across Arcane agents
+.SH SYNOPSIS
+.B arcane-update
+.RI [ options ]
+.br
+.B arcane-update serve
+.RI [ options ]
+.br
+.B arcane-update healthcheck
+.RI [ url ]
+.SH DESCRIPTION
+.B arcane-update
+finds image updates on every agent (environment) of an Arcane server, lets
+you choose which to apply, and applies them.
+.PP
+Images are scanned for vulnerabilities as they are pulled.
+When a compose service's new image has OS-package vulnerabilities that
+Copacetic can fix, it is patched into a
+.IB ref -patched
+image, the project's compose file is switched to it, and the project is
+deployed.
+Services already on a
+.B \-patched
+image are re-patched when their upstream image moves on; if that patch
+fails, the service can fall back to the unpatched upstream image (see
+.BR \-\-no\-fallback ).
+When a new image has nothing fixable, a service on a
+.B \-patched
+tag is switched back to the plain image.
+.PP
+Each changed project is deployed once per run, after all of its images are
+handled, and every updated container is checked to be running its new
+image (force-recreating once if not).
+Arcane's own container is updated last.
+.PP
+A run has three steps: find updates (images with nothing to do are listed as
+skipped), choose which to apply (a checklist in a terminal; everything with
+.BR \-y ),
+and apply them.
+It ends with a summary, which is also saved as
+.IR last\-run.tsv .
+.PP
+.B arcane-update serve
+runs the same steps from a web UI, behind a reverse proxy that authenticates
+users; see
+.BR "WEB UI" .
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-dry\-run
+Find updates and show the plan; change nothing.
+.TP
+.BR \-y ", " \-\-yes
+No prompts: apply everything found, and fall back to the unpatched image when
+re-patching fails.
+Needed (or
+.BR \-n )
+when standard input is not a terminal.
+.TP
+.BR \-a ", " \-\-agent " \fINAME\fR|\fIID\fR"
+Only these agents; comma-separate several.
+.B \-e
+and
+.B \-\-env
+are aliases.
+.TP
+.B \-\-no\-refresh
+Use Arcane's cached update information instead of re-checking registries first.
+.TP
+.B \-\-no\-fallback
+Never rewrite compose files when patching fails.
+.TP
+.B \-\-no\-auto\-patch
+Don't scan or patch regular images.
+.B \-patched
+images are still re-patched.
+.TP
+.BI \-\-patch\-severity " LIST"
+Only fixable vulnerabilities of these severities trigger a patch: a comma list of
+.BR critical ,
+.BR high ,
+.BR medium ,
+.BR low ,
+.BR unknown .
+Default: all (or
+.BR \%PATCH_SEVERITY ).
+.TP
+.B \-\-no\-notify
+Don't send an ntfy notification for this run.
+.TP
+.BI \-\-debug " DIR"
+Save every raw API response in
+.IR DIR ,
+for troubleshooting.
+.TP
+.BR \-h ", " \-\-help
+Show the options.
+.SH WEB UI
+.B arcane-update serve
+.RI [ options ]
+.PP
+Pick agents and options, watch progress live, tick the updates to apply (or
+finish without changes, the web's dry run), answer the patch-fallback question
+if one comes up, and cancel at any point.
+Only one run happens at a time.
+Runs are kept, as JSON, in the state directory; each run's page links to its
+JSON record.
+A run whose updates get no choice within
+.B \-\-choose\-timeout
+ends without applying anything.
+.PP
+It has no login of its own.
+A reverse proxy authenticates users (OIDC through forward-auth with Authentik,
+Authelia, oauth2-proxy, ...) and passes the user name, and optionally groups, in
+headers.
+Those headers are believed only on connections from
+.BR \-\-trusted\-proxies ,
+and the user must be allowed by
+.BR \-\-allow\-users ,
+.B \-\-allow\-groups
+or
+.BR \-\-allow\-any\-user ;
+one of them is required.
+The proxy must drop or overwrite those headers when a client sends them.
+POSTs from other sites are refused.
+.B /healthz
+answers without authentication.
+.PP
+Every option can also be set in the environment as
+.BI \%ARCANE_UPDATE_ OPTION\fR,
+upper-cased with
+.B \-
+as
+.BR _ ,
+for example
+.BR \%ARCANE_UPDATE_ALLOW_GROUPS=admins .
+A flag wins over its variable.
+.SS Listening and authentication
+.TP
+.BI \-\-listen " ADDR"
+Address to listen on (default
+.BR :8080 ).
+.TP
+.BI \-\-trusted\-proxies " LIST"
+Addresses or CIDRs of the proxy, comma or space separated (default
+.BR 127.0.0.1,::1 ).
+Requests from anywhere else get 403.
+.TP
+.BI \-\-user\-header " NAME"
+Header with the authenticated user (default
+.BR Remote\-User ;
+Authentik's Caddy outpost uses
+.BR X\-Authentik\-Username ).
+.TP
+.BI \-\-groups\-header " NAME"
+Header with the user's groups, separated by
+.B ,
+or
+.B |
+(default
+.BR Remote\-Groups ;
+Authentik:
+.BR X\-Authentik\-Groups ).
+Empty to ignore groups.
+.TP
+.BI \-\-allow\-users " LIST"
+Users allowed in, comma separated.
+.TP
+.BI \-\-allow\-groups " LIST"
+Groups allowed in, comma separated (group names may contain spaces).
+.TP
+.B \-\-allow\-any\-user
+Let in everyone the proxy authenticated.
+.TP
+.B \-\-no\-auth
+For testing only: no authentication at all.
+Every request, from anywhere, is
+.BR \-\-no\-auth\-user ;
+the trusted-proxy and allow settings are ignored, the page shows a
+.B no auth
+badge, and the server logs a warning (another if it isn't listening on loopback
+only).
+Anyone who can reach the port can apply updates.
+.TP
+.BI \-\-no\-auth\-user " NAME"
+Name runs are recorded under with
+.B \-\-no\-auth
+(default
+.BR anonymous ).
+.TP
+.BI \-\-trusted\-origin " URL"
+An extra origin allowed to POST; repeatable.
+Same-origin requests are always allowed, so this is only needed when the proxy
+rewrites the Host header.
+.SS Runs
+.TP
+.BI \-\-choose\-timeout " DURATION"
+How long a run's updates wait for a choice (default
+.BR 1h ).
+Durations are Go durations:
+.BR 90m ,
+.BR 12h ,
+\&...
+.TP
+.BI \-\-public\-url " URL"
+The UI's external URL, for links in notifications.
+.TP
+.BI \-\-state\-dir " DIR"
+Where run history is kept (default
+.IR $\%XDG_STATE_HOME/arcane\-update ,
+that is
+.IR ~/.local/state/arcane\-update ).
+.TP
+.BI \-\-keep " N"
+Runs kept in history (default 200).
+.TP
+.BI \-\-debug " DIR"
+Save every raw Arcane API response in
+.IR DIR .
+.SS Scheduled runs
+.TP
+.BI \-\-schedule " CRON"
+Start a run on this schedule: five cron fields (minute, hour, day of month,
+month, day of week, with
+.BR * ,
+lists, ranges and steps) or
+.BR @hourly ,
+.BR @daily ,
+.BR @midnight ,
+.BR @weekly ,
+.BR @monthly ,
+in the
+.B TZ
+time zone.
+A time skipped by a daylight-saving change runs just after it; a repeated hour
+runs once.
+A run that comes due while another run is going is skipped (and notified).
+.TP
+.BI \-\-schedule\-mode " MODE"
+.B plan
+(default): find updates, send a notification, and wait
+.B \-\-schedule\-wait
+for someone to choose in the UI.
+.BR apply :
+apply everything found, like
+.BR \-y .
+.TP
+.BI \-\-schedule\-agents " LIST"
+Only these agents (default all).
+.TP
+.BI \-\-schedule\-fallback " MODE"
+When re-patching a
+.B \-patched
+image fails:
+.B never
+(default) stays on the old patched image,
+.B always
+switches to the unpatched upstream.
+In plan mode,
+.B ask
+asks in the UI.
+.TP
+.BI \-\-schedule\-wait " DURATION"
+Plan mode: how long updates wait for a choice (default
+.BR 12h ).
+.SS Notifications
+.TP
+.BI \-\-ntfy\-topic " TOPIC"
+.TQ
+.BI \-\-ntfy\-server " URL"
+.TQ
+.BI \-\-ntfy\-on " WHEN"
+Same as the
+.B \%ARCANE_UPDATE_NTFY_*
+variables below.
+.SH HEALTH CHECK
+.B arcane-update healthcheck
+.RI [ url ]
+fetches
+.B /healthz
+from the server on
+.B \%ARCANE_UPDATE_LISTEN
+(or
+.IR url )
+and exits 0 if it answers, for container health checks.
+.SH NOTIFICATIONS
+Both the command line and
+.B serve
+can report runs to
+.UR https://ntfy.sh
+ntfy
+.UE ,
+on ntfy.sh or your own server, when
+.B \%ARCANE_UPDATE_NTFY_TOPIC
+is set.
+The title summarises the run ("arcane-update: 2 updated, 1 failed"); the body
+lists results, worst first.
+Failures are sent with high priority.
+.PP
+.B \%ARCANE_UPDATE_NTFY_ON
+chooses which runs are reported:
+.TP
+.B changes
+(default) Updates were applied, something warned or failed, or a run nobody was
+watching (no terminal, or the schedule) found updates.
+.TP
+.B problems
+Only warnings and failures.
+.TP
+.B always
+Every run.
+.PP
+Scheduled plans always notify when they find updates, since they are waiting
+for someone.
+.SH ENVIRONMENT
+.SS Arcane
+.TP
+.B \%ARCANE_URL
+Arcane's URL, e.g.
+.BR https://arcane.example .
+.TP
+.B \%ARCANE_API_KEY
+API key, sent in
+.B \%ARCANE_AUTH_HEADER
+(default
+.BR X\-API\-Key ).
+.TP
+.B \%ARCANE_TOKEN
+Bearer token, instead of a key.
+.TP
+.BR \%ARCANE_API_KEY_FILE ", " \%ARCANE_TOKEN_FILE
+Read the key or token from a file (Docker secrets).
+.TP
+.B \%ARCANE_CLI_CONFIG
+arcane-cli's config file, read for
+.B server_url
+and
+.B api_key
+when the variables above aren't set (default
+.IR ~/.config/arcanecli.yml ).
+.SS Behaviour
+.TP
+.B \%ARCANE_PATCH_SUFFIX
+Patched tag suffix (default
+.BR patched ).
+.TP
+.B \%PATCH_SEVERITY
+Default for
+.BR \-\-patch\-severity .
+.TP
+.BR \%SCAN_TIMEOUT ", " \%PATCH_TIMEOUT ", " \%POLL_INTERVAL
+Seconds to wait for a vulnerability scan (default 1800) and a patch (2700), and
+between status checks (5).
+.TP
+.B \%NO_COLOR
+No colours in the terminal.
+.TP
+.B TZ
+Time zone for schedules and times shown in the UI.
+.SS Notifications
+.TP
+.B \%ARCANE_UPDATE_NTFY_TOPIC
+Topic to publish to; a full URL
+.RB ( https://ntfy.example/topic )
+sets the server too.
+Notifications are off without it.
+.TP
+.B \%ARCANE_UPDATE_NTFY_SERVER
+Server (default
+.BR https://ntfy.sh ).
+.TP
+.BR \%ARCANE_UPDATE_NTFY_TOKEN ", " \%ARCANE_UPDATE_NTFY_TOKEN_FILE
+Access token, or a file holding it.
+.TP
+.BR \%ARCANE_UPDATE_NTFY_USER ", " \%ARCANE_UPDATE_NTFY_PASSWORD
+Basic authentication, instead of a token.
+.TP
+.B \%ARCANE_UPDATE_NTFY_ON
+.BR changes ,
+.B problems
+or
+.BR always ;
+see
+.BR NOTIFICATIONS .
+.SS Web UI
+.ad l
+.BR \%ARCANE_UPDATE_LISTEN ,
+.BR \%ARCANE_UPDATE_TRUSTED_PROXIES ,
+.BR \%ARCANE_UPDATE_USER_HEADER ,
+.BR \%ARCANE_UPDATE_GROUPS_HEADER ,
+.BR \%ARCANE_UPDATE_ALLOW_USERS ,
+.BR \%ARCANE_UPDATE_ALLOW_GROUPS ,
+.BR \%ARCANE_UPDATE_ALLOW_ANY_USER ,
+.BR \%ARCANE_UPDATE_NO_AUTH ,
+.BR \%ARCANE_UPDATE_NO_AUTH_USER ,
+.BR \%ARCANE_UPDATE_TRUSTED_ORIGIN ,
+.BR \%ARCANE_UPDATE_CHOOSE_TIMEOUT ,
+.BR \%ARCANE_UPDATE_PUBLIC_URL ,
+.BR \%ARCANE_UPDATE_SCHEDULE ,
+.BR \%ARCANE_UPDATE_SCHEDULE_MODE ,
+.BR \%ARCANE_UPDATE_SCHEDULE_AGENTS ,
+.BR \%ARCANE_UPDATE_SCHEDULE_FALLBACK ,
+.BR \%ARCANE_UPDATE_SCHEDULE_WAIT ,
+.BR \%ARCANE_UPDATE_STATE_DIR ,
+.BR \%ARCANE_UPDATE_KEEP ,
+.B \%ARCANE_UPDATE_DEBUG
+set the
+.B serve
+option of the same name.
+Boolean ones take
+.B true
+or
+.BR 1 .
+.ad
+.SH FILES
+.TP
+.I ~/.config/arcanecli.yml
+arcane-cli's config, a fallback for the server URL and API key.
+.TP
+.I ~/.local/state/arcane\-update/last\-run.tsv
+The last command-line run's results: status, agent, image, detail, tab separated.
+.TP
+.I ~/.local/state/arcane\-update/runs/
+Web UI run history, one JSON file per run.
+.SH EXIT STATUS
+.TP
+.B 0
+Done (including dry runs and nothing to do).
+.TP
+.B 1
+Error: no configuration, Arcane unreachable, aborted, bad options.
+.TP
+.B 2
+Something failed; see the summary.
+.TP
+.B 130
+Cancelled (interrupt or SIGTERM).
+.SH EXAMPLES
+See what would change on one agent:
+.PP
+.RS
+.EX
+arcane\-update \-n \-a jupiter
+.EE
+.RE
+.PP
+Update everything from cron, notifying a self-hosted ntfy only about problems:
+.PP
+.RS
+.EX
+\%ARCANE_UPDATE_NTFY_TOPIC=https://ntfy.example/arcane \e
+\%ARCANE_UPDATE_NTFY_ON=problems \e
+  arcane\-update \-y
+.EE
+.RE
+.PP
+Web UI behind Caddy and Authentik, planning a run every morning:
+.PP
+.RS
+.EX
+\%ARCANE_UPDATE_USER_HEADER=X\-Authentik\-Username \e
+\%ARCANE_UPDATE_GROUPS_HEADER=X\-Authentik\-Groups \e
+\%ARCANE_UPDATE_ALLOW_GROUPS="authentik Admins" \e
+\%ARCANE_UPDATE_TRUSTED_PROXIES=172.30.0.2 \e
+  arcane\-update serve \-\-schedule "30 4 * * *" \e
+    \-\-public\-url https://arcane\-update.example
+.EE
+.RE
+.PP
+Try the web UI locally without a proxy:
+.PP
+.RS
+.EX
+arcane\-update serve \-\-no\-auth \-\-listen 127.0.0.1:8080
+.EE
+.RE
+.SH SEE ALSO
+.BR docker (1),
+.BR crontab (5)
+.PP
+The README, and
+.I deploy/
+for a Docker Compose and Caddyfile example.

@@ -7,8 +7,9 @@ There are two versions with the same flags and behaviour:
 - `arcane-update` — Go, talks to Arcane's REST API directly (no arcane-cli, jq,
   curl or gum needed). Build it with `make` (or `go build -o arcane-update
   ./cmd/arcane-update`); `make help` lists the rest: `test`, `check` (gofmt, vet
-  and race-detector tests), `dry-run`, `serve`, `serve-noauth`, `install`
-  (to `~/.local/bin`, or `PREFIX=…`) and `clean`.
+  and race-detector tests), `dry-run`, `serve`, `serve-noauth`, `man`, `install`
+  (binary to `~/.local/bin` and man page to `~/.local/share/man/man1`, or
+  `PREFIX=…`) and `clean`. `man ./man/arcane-update.1` documents every option.
 
 - `arcane-update.sh` — the original bash script (needs arcane-cli, jq, curl, gum).
 

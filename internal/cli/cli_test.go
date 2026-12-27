@@ -4,6 +4,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -55,5 +57,19 @@ func TestLoadConfigKeyFile(t *testing.T) {
 	t.Setenv("ARCANE_API_KEY_FILE", filepath.Join(dir, "missing"))
 	if _, err := LoadConfig(); err == nil {
 		t.Error("missing key file accepted")
+	}
+}
+
+// Every flag and variable in --help is in the man page.
+func TestManPageCoversUsage(t *testing.T) {
+	b, err := os.ReadFile("../../man/arcane-update.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	man := strings.ReplaceAll(string(b), `\-`, "-")
+	for _, w := range regexp.MustCompile(`--[a-z][a-z-]+|\b[A-Z][A-Z_]{3,}[A-Z]\b`).FindAllString(usageText, -1) {
+		if !strings.Contains(man, w) {
+			t.Errorf("man page lacks %s", w)
+		}
 	}
 }

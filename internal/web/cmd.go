@@ -90,6 +90,13 @@ func env(name, def string) string {
 	return def
 }
 
+func envInt(name string, def int) int {
+	if n, err := strconv.Atoi(env(name, "")); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
 func envDuration(name string, def time.Duration) time.Duration {
 	if d, err := time.ParseDuration(env(name, "")); err == nil {
 		return d
@@ -139,7 +146,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, error) {
 	fs.StringVar(&f.ntfy.Server, "ntfy-server", f.ntfy.Server, "")
 	fs.StringVar(&f.ntfy.When, "ntfy-on", f.ntfy.When, "")
 	fs.StringVar(&f.stateDir, "state-dir", env("STATE_DIR", ""), "")
-	fs.IntVar(&f.keep, "keep", 200, "")
+	fs.IntVar(&f.keep, "keep", envInt("KEEP", 200), "")
 	fs.StringVar(&f.debugDir, "debug", env("DEBUG", ""), "")
 	fs.Var(&f.origins, "trusted-origin", "")
 	help := false
@@ -265,6 +272,9 @@ func serve(f serveFlags) error {
 		if f.stateDir, err = cli.StateDir(); err != nil {
 			return err
 		}
+	}
+	if f.keep < 1 {
+		return errors.New("--keep must be at least 1")
 	}
 	store, err := OpenStore(f.stateDir, f.keep)
 	if err != nil {
