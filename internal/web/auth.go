@@ -22,12 +22,17 @@ type Auth struct {
 	Users        []string
 	Groups       []string
 	AnyUser      bool // any authenticated user may use it
+	// NoAuth turns authentication off (for testing): every request is NoAuthUser,
+	// from anywhere, and the headers are ignored.
+	NoAuth     bool
+	NoAuthUser string
 }
 
 // User is who is making a request.
 type User struct {
 	Name   string
 	Groups []string
+	NoAuth bool // authentication is off
 }
 
 type userKey struct{}
@@ -106,6 +111,15 @@ func (a Auth) allowed(u User) bool {
 
 // Wrap rejects requests that didn't come through the proxy or whose user isn't allowed.
 func (a Auth) Wrap(next http.Handler) http.Handler {
+	if a.NoAuth {
+		u := User{Name: a.NoAuthUser, NoAuth: true}
+		if u.Name == "" {
+			u.Name = "anonymous"
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
+		})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.trusted(r.RemoteAddr) {
 			slog.Warn("request not from a trusted proxy", "remote", r.RemoteAddr, "path", r.URL.Path)

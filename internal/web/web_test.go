@@ -433,6 +433,42 @@ func TestInterruptedRunsAreCancelledOnLoad(t *testing.T) {
 	}
 }
 
+func TestNoAuth(t *testing.T) {
+	a, err := authFrom(serveFlags{noAuth: true, noAuthUser: "tester", trusted: "nonsense"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := newHarness(t)
+	hs.s.cfg.Auth = a
+	h, err := hs.s.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.h = h
+	// from anywhere, with no headers
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "198.51.100.7:5555"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "no auth") || !strings.Contains(w.Body.String(), "tester") {
+		t.Fatalf("no-auth index: %d", w.Code)
+	}
+	run := hs.start()
+	if run.User != "tester" {
+		t.Errorf("run user %q", run.User)
+	}
+	// still no cross-site POSTs
+	if w := hs.do("POST", "/runs/"+run.ID+"/cancel", nil, "Sec-Fetch-Site", "cross-site"); w.Code != http.StatusForbidden {
+		t.Errorf("cross-site POST with no-auth: %d", w.Code)
+	}
+	run.Cancel()
+	waitOver(t, run)
+
+	if loopbackOnly(":8080") || loopbackOnly("0.0.0.0:8080") || !loopbackOnly("127.0.0.1:8080") || !loopbackOnly("[::1]:80") || !loopbackOnly("localhost:1") {
+		t.Error("loopbackOnly")
+	}
+}
+
 func TestAuthConfig(t *testing.T) {
 	base := serveFlags{trusted: "10.0.0.0/8, 172.30.0.5", userHeader: "Remote-User"}
 	if _, err := authFrom(base); err == nil {

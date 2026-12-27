@@ -11,7 +11,7 @@
 {{end}}
 {{define "header"}}<header>
   <a href="/" class="brand">arcane-update</a>
-  <span class="user">{{.Name}}</span>
+  <span class="user">{{if .NoAuth}}<span class="noauth" title="started with --no-auth">no auth</span> {{end}}{{.Name}}</span>
 </header>
 <main>
 {{end}}

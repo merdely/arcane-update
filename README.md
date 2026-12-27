@@ -5,12 +5,10 @@ Updates both patched and un-patched containers across every Arcane agent.
 There are two versions with the same flags and behaviour:
 
 - `arcane-update` — Go, talks to Arcane's REST API directly (no arcane-cli, jq,
-  curl or gum needed). Build it with:
-
-  ```sh
-  go build -o arcane-update ./cmd/arcane-update
-  go test ./...
-  ```
+  curl or gum needed). Build it with `make` (or `go build -o arcane-update
+  ./cmd/arcane-update`); `make help` lists the rest: `test`, `check` (gofmt, vet
+  and race-detector tests), `dry-run`, `serve`, `serve-noauth`, `install`
+  (to `~/.local/bin`, or `PREFIX=…`) and `clean`.
 
 - `arcane-update.sh` — the original bash script (needs arcane-cli, jq, curl, gum).
 
@@ -53,6 +51,12 @@ the user in `Remote-User` (and groups in `Remote-Groups`). Then:
 ARCANE_UPDATE_ALLOW_GROUPS=admins ARCANE_UPDATE_TRUSTED_PROXIES=172.18.0.0/16 \
   ./arcane-update serve --listen :8080
 ```
+
+For testing without a proxy, `--no-auth` (or `make serve-noauth`, which listens on
+`127.0.0.1:8080`) turns authentication off: every request is `--no-auth-user`
+(default `anonymous`), the page header shows a red "no auth" badge, and the log
+warns at startup — loudly if the address isn't loopback-only. Anyone who can reach
+the port can apply updates, so keep it on localhost or an SSH tunnel.
 
 `/healthz` answers without auth for container health checks. Every flag can also
 be set as `ARCANE_UPDATE_<FLAG>`; see `arcane-update serve --help`.
