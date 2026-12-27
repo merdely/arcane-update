@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# arcane-update — find image updates across every Arcane environment, let you
+# arcane-update.sh — find image updates across every Arcane environment, let you
 # skip any, then apply the rest:
 #
 #   regular images  → pull → vuln scan. If the new image has fixable OS-package
