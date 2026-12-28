@@ -27,8 +27,10 @@ and image-ref matching), `internal/cli` (the terminal front end) and `internal/w
 `arcane-update --version` prints the version (`v1.0.3`, plus the commit when built
 from a git checkout, e.g. `v1.0.3 (c766cb9)`). It is also the first line of every
 run's log, the first line `serve` logs at startup, and the web UI's page footer.
-It lives in `internal/version` and is bumped with each release; tag the release
-commit to match (`git tag v1.0.3`).
+It lives in `internal/version`, the man page and the Dockerfile; `make bump`
+raises the patch level in all three and commits it as `chore: bump version to
+vX.Y.Z` (`make bump VERSION=1.1.0` for any other version). Then tag the commit
+(`git tag v1.1.0`); the Dockerfile builds from that tag.
 
 ## Web UI
 

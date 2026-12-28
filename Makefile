@@ -9,7 +9,10 @@ ARGS    ?=
 IMAGE   ?= arcane-update:latest
 
 .DEFAULT_GOAL := build
-.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth man install uninstall docker clean
+.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth man install uninstall docker bump clean
+
+# the files that carry the version; make bump keeps them in step
+VERSION_FILES := internal/version/version.go man/arcane-update.1 Dockerfile
 
 help: ## list targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-13s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -56,6 +59,26 @@ uninstall: ## remove what install installed
 
 docker: ## build the container image $(IMAGE)
 	docker build -t $(IMAGE) .
+
+bump: ## bump the version (code, man page, Dockerfile) and commit; VERSION=x.y.z, default next patch
+	@set -e; \
+	cur=$$(sed -n 's/^var Version = "\([^"]*\)"$$/\1/p' internal/version/version.go); \
+	[ -n "$$cur" ] || { echo "bump: no version in internal/version/version.go"; exit 1; }; \
+	new="$(VERSION)"; \
+	if [ -z "$$new" ]; then new=$$(echo "$$cur" | awk -F. '{ printf "%d.%d.%d", $$1, $$2, $$3 + 1 }'); fi; \
+	new=$${new#v}; \
+	echo "$$new" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' || { echo "bump: VERSION=$$new isn't x.y.z"; exit 1; }; \
+	[ "$$new" != "$$cur" ] || { echo "bump: already $$cur"; exit 1; }; \
+	if ! git diff --quiet HEAD -- $(VERSION_FILES); then \
+		echo "bump: uncommitted changes in $(VERSION_FILES); commit or stash them first"; exit 1; fi; \
+	sed -i.bak "s/^var Version = \"$$cur\"$$/var Version = \"$$new\"/" internal/version/version.go; \
+	sed -i.bak "s/\"arcane-update $$cur\"/\"arcane-update $$new\"/" man/arcane-update.1; \
+	sed -i.bak "s/^ARG CONTAINER_VERSION=$$cur$$/ARG CONTAINER_VERSION=$$new/" Dockerfile; \
+	for f in $(VERSION_FILES); do rm -f "$$f.bak"; \
+		if git diff --quiet HEAD -- "$$f"; then echo "bump: $$f doesn't say $$cur; fix it by hand, nothing committed"; \
+			git checkout -- $(VERSION_FILES); exit 1; fi; done; \
+	git commit -q -m "chore: bump version to v$$new" -- $(VERSION_FILES); \
+	echo "bumped $$cur -> $$new and committed; tag it with: git tag v$$new"
 
 clean: ## remove the built binary
 	rm -f $(BIN)
