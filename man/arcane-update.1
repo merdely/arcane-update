@@ -30,6 +30,18 @@ fails, the service can fall back to the unpatched upstream image (see
 When a new image has nothing fixable, a service on a
 .B \-patched
 tag is switched back to the plain image.
+A
+.B \-patched
+tag exists only on its agent, so a service whose
+.B pull_policy
+pulls on every deploy
+.RB ( always ,
+.BR daily ,
+.BR weekly ,
+.BR every_ ...)
+is not switched to it; it is updated unpatched, with a warning to remove the
+line or set it to
+.BR missing .
 .PP
 Each changed project is deployed once per run, after all of its images are
 handled, and every updated container is checked to be running its new

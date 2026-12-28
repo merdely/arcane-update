@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -179,9 +180,30 @@ func (e *Engine) upgradeAndRecord(ctx context.Context, c Candidate, conts []Cont
 	e.record(okSt, c.AgentName, c.Image, d)
 }
 
+// pullPolicyError: a service's pull_policy makes compose pull its image on every deploy,
+// which can't work for a -patched tag that only exists on the agent.
+type pullPolicyError struct {
+	service, policy, ref string
+	already              bool // compose already names ref (an earlier run switched it)
+}
+
+func (p *pullPolicyError) Error() string {
+	return fmt.Sprintf("service %s has pull_policy: %s, so every deploy pulls %s from its registry, where it doesn't exist (it's only on the agent); remove the pull_policy line or set it to missing",
+		p.service, p.policy, p.ref)
+}
+
+// pullBlocked reports whether compose content would pull the local-only ref on deploy.
+func pullBlocked(cc, ref string, already bool) error {
+	if svc, pol := compose.PullingService(cc, ref); svc != "" {
+		return &pullPolicyError{service: svc, policy: pol, ref: ref, already: already}
+	}
+	return nil
+}
+
 // retarget switches a project's compose image: lines from from to its patched/upstream
 // tag. already is true when the file names only the target tag: an earlier run switched
-// it but the containers weren't recreated.
+// it but the containers weren't recreated. Switching to -patched is refused (a
+// *pullPolicyError) when the service's pull_policy would pull it on every deploy.
 func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mode compose.Mode) (already bool, err error) {
 	cc, err := e.C.ComposeContent(ctx, eid, pid)
 	if cc == "" {
@@ -193,9 +215,19 @@ func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mo
 	out, n := compose.Retarget(cc, from, mode, e.Opt.Suffix)
 	if n == 0 {
 		if target != "" && compose.Has(cc, target) {
+			if mode == compose.Patch {
+				if err := pullBlocked(cc, target, true); err != nil {
+					return true, err
+				}
+			}
 			return true, nil
 		}
 		return false, fmt.Errorf("'%s' not in the main compose file; its image: lines are: %s", from, cut(strings.Join(compose.ImageLines(cc), ","), 200))
+	}
+	if mode == compose.Patch {
+		if err := pullBlocked(cc, from, false); err != nil {
+			return false, err
+		}
 	}
 	if out == cc {
 		return false, nil
@@ -222,6 +254,11 @@ func (e *Engine) switchProjects(ctx context.Context, c Candidate, img string, mo
 	for _, pid := range projectsOf(conts) {
 		p := e.projectName(c.AgentID, pid)
 		already, err := e.retarget(ctx, c.AgentID, pid, img, target, mode)
+		if pe := (*pullPolicyError)(nil); errors.As(err, &pe) && pe.already {
+			// Arcane's updater would pull the -patched tag too, so don't fall back to it
+			e.record(Fail, c.AgentName, img, fmt.Sprintf("%s: compose already uses %s, but it can't be deployed: %s", p, target, err))
+			continue
+		}
 		if err != nil {
 			e.record(Warn, c.AgentName, p, fmt.Sprintf("%s: couldn't switch compose (%s): %s", img, mode, err))
 			failed = append(failed, contsIn(conts, pid)...)
@@ -247,6 +284,12 @@ func (e *Engine) redeployProjects(ctx context.Context, c Candidate, conts []Cont
 	want := e.imageID(ctx, c.AgentID, c.Image)
 	for _, pid := range projectsOf(conts) {
 		p := e.projectName(c.AgentID, pid)
+		if cc, _ := e.C.ComposeContent(ctx, c.AgentID, pid); cc != "" {
+			if err := pullBlocked(cc, c.Image, true); err != nil {
+				e.record(Fail, c.AgentName, c.Image, fmt.Sprintf("%s; %s not redeployed: %s", label, p, err))
+				continue
+			}
+		}
 		e.queueDeploy(c.AgentID, pid, "redeploy", deployItem{
 			agentName: c.AgentName, project: p, image: c.Image, want: want, conts: contsIn(conts, pid),
 			okStatus: OK, okDetail: fmt.Sprintf("%s; redeployed %s", label, p),

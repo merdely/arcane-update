@@ -370,3 +370,55 @@ func TestComposeAlreadyPatched(t *testing.T) {
 		t.Errorf("audiobookshelf not on the patched image: %+v", c)
 	}
 }
+
+// pull_policy: always (or a refresh window) makes compose pull on every deploy, which
+// fails for a -patched tag that only exists on the agent: don't switch to it.
+func TestPullPolicyBlocksPatch(t *testing.T) {
+	f := standard(t, false)
+	const cc = "services:\n  audiobookshelf:\n    image: " + absRef + "\n    pull_policy: always\n"
+	f.projects[0].Compose = cc
+	e, _ := f.run(opts())
+	res := e.Results()
+	find(t, res, Warn, "abs", "couldn't switch compose (patch): service audiobookshelf has pull_policy: always, so every deploy pulls "+absRef+" from its registry")
+	find(t, res, Warn, absRef, "these run UNPATCHED")
+	if got := f.compose("p1"); got != cc {
+		t.Errorf("compose changed:\n%s", got)
+	}
+	if c := f.cont("audiobookshelf"); c.ImageID != "sha256:new1" {
+		t.Errorf("audiobookshelf not updated: %+v", c)
+	}
+}
+
+// Already switched (the user's logseq case) with pull_policy: always: deploying fails
+// and so would Arcane's updater, so say what to change instead of trying either.
+func TestPullPolicyBlocksAlreadyPatched(t *testing.T) {
+	f := standard(t, false)
+	const cc = "services:\n  audiobookshelf:\n    pull_policy: daily\n    image: " + absRef + "-patched\n"
+	f.projects[0].Compose = cc
+	e, _ := f.run(opts())
+	res := e.Results()
+	find(t, res, Fail, absRef, "abs: compose already uses "+absRef+"-patched, but it can't be deployed: service audiobookshelf has pull_policy: daily")
+	for _, r := range res {
+		if r.Target == absRef && r.Status != Fail {
+			t.Errorf("unexpected %s: %s", r.Status, r.Detail)
+		}
+	}
+	if got := f.compose("p1"); got != cc {
+		t.Errorf("compose changed:\n%s", got)
+	}
+	for _, d := range f.deploys {
+		if strings.HasPrefix(d, "p1:") {
+			t.Errorf("abs deployed: %v", f.deploys)
+		}
+	}
+	if c := f.cont("audiobookshelf"); c.ImageID != "sha256:old1" {
+		t.Errorf("abs touched: %+v", c)
+	}
+}
+
+func TestPullPolicyBlocksRedeploy(t *testing.T) {
+	f := standard(t, false)
+	f.projects[1].Compose = "services:\n  bar:\n    image: \"" + barRef + "\"\n    pull_policy: always\n"
+	e, _ := f.run(opts())
+	find(t, e.Results(), Fail, barRef, "bar not redeployed: service bar has pull_policy: always")
+}

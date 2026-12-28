@@ -150,5 +150,13 @@ updated unpatched and the run reports a warning.
 
 Standalone containers (not in a compose project) are never switched to a patched tag.
 
+A `-patched` tag exists only on the agent, so compose can't pull it. Services whose
+`pull_policy` pulls on every deploy (`always`, `daily`, `weekly`, `every_…`) are
+therefore never switched to `-patched` (the Go version updates them unpatched and
+says which line to change). If such a service already uses `-patched`, the run
+fails with the same advice instead of trying a deploy that can't work. Arcane lets
+a service's `pull_policy` override the policy the deploy asks for. Remove the line
+or set it to `missing` to have the service patched.
+
 Options: `--no-auto-patch` (old behaviour), `--patch-severity critical,high`
 (only these severities trigger a patch).

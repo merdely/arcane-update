@@ -89,3 +89,63 @@ func ImageLines(content string) []string {
 	}
 	return out
 }
+
+var (
+	keyLine    = regexp.MustCompile(`^(\s*)([\w.-]+):(\s.*)?$`)
+	pullPolicy = regexp.MustCompile(`^\s*pull_policy:\s*(.*)$`)
+)
+
+// PullingService finds a service whose image: is ref and whose pull_policy makes
+// compose pull it on every deploy (always, or a refresh window: daily, weekly,
+// every_<duration>). A local-only image such as a -patched tag can't be deployed then.
+// It returns the service name and its pull_policy, or "" when there's none.
+func PullingService(content, ref string) (service, policy string) {
+	lines := strings.Split(content, "\n")
+	for i, l := range lines {
+		m := imageLine.FindStringSubmatch(l)
+		if m == nil {
+			continue
+		}
+		if r, _, _ := split(m[2]); !imageref.Equal(r, ref) {
+			continue
+		}
+		ind := indent(l)
+		// the service is the nearest key above with less indentation
+		start, name := -1, ""
+		for j := i - 1; j >= 0; j-- {
+			if k := keyLine.FindStringSubmatch(lines[j]); k != nil && len(k[1]) < ind {
+				start, name = j, k[2]
+				break
+			}
+		}
+		if start < 0 {
+			continue
+		}
+		for j := start + 1; j < len(lines); j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			if indent(lines[j]) < ind {
+				break
+			}
+			if indent(lines[j]) != ind {
+				continue
+			}
+			if p := pullPolicy.FindStringSubmatch(lines[j]); p != nil {
+				v, _, _ := split(p[1])
+				if pullsEveryTime(v) {
+					return name, v
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+func pullsEveryTime(policy string) bool {
+	p := strings.ToLower(policy)
+	return p == "always" || p == "daily" || p == "weekly" || strings.HasPrefix(p, "every_")
+}
+
+func indent(l string) int { return len(l) - len(strings.TrimLeft(l, " \t")) }

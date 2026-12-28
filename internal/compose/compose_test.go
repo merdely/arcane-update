@@ -48,3 +48,37 @@ func TestHas(t *testing.T) {
 		}
 	}
 }
+
+func TestPullingService(t *testing.T) {
+	const c = `services:
+  sync:
+    # pull_policy: always   (a comment doesn't count)
+    image: ghcr.io/x/sync:latest-patched
+    environment:
+      pull_policy: always
+    pull_policy: "always"  # upstream's example
+  web:
+    image: ghcr.io/x/web:latest
+    pull_policy: missing
+  db:
+    pull_policy: daily
+    image: postgres:16
+  cache:
+    image: redis:7
+    restart: unless-stopped
+`
+	for ref, want := range map[string][2]string{
+		"ghcr.io/x/sync:latest-patched": {"sync", "always"},
+		"ghcr.io/x/web:latest":          {"", ""},
+		"docker.io/library/postgres:16": {"db", "daily"},
+		"redis:7":                       {"", ""},
+		"nginx":                         {"", ""},
+	} {
+		if s, p := PullingService(c, ref); s != want[0] || p != want[1] {
+			t.Errorf("PullingService(%q) = %q, %q; want %q, %q", ref, s, p, want[0], want[1])
+		}
+	}
+	if s, p := PullingService("services:\n  a:\n    image: x:1\n    pull_policy: every_12h\n  b:\n    pull_policy: always\n", "x:1"); s != "a" || p != "every_12h" {
+		t.Errorf("every_12h: %q %q", s, p)
+	}
+}
