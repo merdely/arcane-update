@@ -24,6 +24,7 @@ import (
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/engine"
 	"src.erdely.in/mike/arcane-update/internal/notify"
+	"src.erdely.in/mike/arcane-update/internal/version"
 )
 
 //go:embed templates/*.html static/*
@@ -366,6 +367,7 @@ func (s *Server) execute(ctx context.Context, run *Run) {
 	opt.Agents, opt.Refresh, opt.AutoPatch, opt.Severity, opt.Fallback = ro.Agents, ro.Refresh, ro.AutoPatch, ro.Severity, ro.Fallback
 	eng := engine.New(s.cfg.NewClient(), opt, run)
 
+	run.Info("arcane-update " + version.String())
 	agents, err := eng.AgentList(ctx)
 	if err == nil && len(agents) == 0 {
 		err = errors.New("no matching agents")
@@ -567,6 +569,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 }
 
 var funcs = template.FuncMap{
+	"version": version.String,
 	"icon": func(st engine.Status) string {
 		return map[engine.Status]string{engine.OK: "✔", engine.Skip: "⏭", engine.Warn: "!", engine.Fail: "✗"}[st]
 	},

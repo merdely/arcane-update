@@ -9,6 +9,7 @@ header { display: flex; justify-content: space-between; align-items: center; pad
 .brand img { display: block; }
 .user { color: var(--muted); }
 main { max-width: 1200px; margin: 0 auto; padding: 1rem 1.2rem 3rem; }
+footer { max-width: 1200px; margin: 0 auto; padding: 1rem 1.2rem 1.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; text-align: center; }
 h1 { font-size: 1.3rem; } h2 { font-size: 1.1rem; margin: .2rem 0 .7rem; }
 a { color: var(--accent); }
 code { font-size: .9em; overflow-wrap: anywhere; }

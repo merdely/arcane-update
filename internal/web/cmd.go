@@ -21,6 +21,7 @@ import (
 	"src.erdely.in/mike/arcane-update/internal/cli"
 	"src.erdely.in/mike/arcane-update/internal/engine"
 	"src.erdely.in/mike/arcane-update/internal/notify"
+	"src.erdely.in/mike/arcane-update/internal/version"
 )
 
 const serveUsage = `usage: arcane-update serve [options]
@@ -70,9 +71,10 @@ Notifications (ntfy):
   --state-dir DIR         where run history is kept (default ~/.local/state/arcane-update)
   --keep N                runs kept in history (default 200)
   --debug DIR             save every raw Arcane API response into DIR
+  --version               print the version and exit
   -h, --help
 
-Every option can also be set in the environment as ARCANE_UPDATE_<OPTION>, e.g.
+Every option but --version and --help can also be set in the environment as ARCANE_UPDATE_<OPTION>, e.g.
 ARCANE_UPDATE_ALLOW_GROUPS=admins. Arcane's URL and key, the patch suffix,
 PATCH_SEVERITY and timeouts are read as for the command line (arcane-update --help).
 One of --allow-users, --allow-groups, --allow-any-user or --no-auth is required.
@@ -149,12 +151,17 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, error) {
 	fs.IntVar(&f.keep, "keep", envInt("KEEP", 200), "")
 	fs.StringVar(&f.debugDir, "debug", env("DEBUG", ""), "")
 	fs.Var(&f.origins, "trusted-origin", "")
-	help := false
+	help, ver := false, false
 	fs.BoolVar(&help, "h", false, "")
 	fs.BoolVar(&help, "help", false, "")
+	fs.BoolVar(&ver, "version", false, "")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprint(stderr, serveUsage)
 		return f, err
+	}
+	if ver {
+		fmt.Println("arcane-update " + version.String())
+		return f, flag.ErrHelp
 	}
 	if help {
 		fmt.Fprint(os.Stdout, serveUsage)
@@ -313,13 +320,13 @@ func serve(f serveFlags) error {
 		return err
 	}
 	if auth.NoAuth {
-		slog.Info("arcane-update serve", "arcane", cfg.URL, "state", f.stateDir)
+		slog.Info("arcane-update serve", "version", version.String(), "arcane", cfg.URL, "state", f.stateDir)
 		slog.Warn("AUTHENTICATION IS OFF (--no-auth): anyone who can reach " + f.listen + " can update containers")
 		if !loopbackOnly(f.listen) {
 			slog.Warn("--no-auth while listening beyond loopback; use --listen 127.0.0.1:8080 to keep it local")
 		}
 	} else {
-		slog.Info("arcane-update serve", "arcane", cfg.URL, "state", f.stateDir, "trusted-proxies", f.trusted,
+		slog.Info("arcane-update serve", "version", version.String(), "arcane", cfg.URL, "state", f.stateDir, "trusted-proxies", f.trusted,
 			"user-header", auth.UserHeader, "users", auth.Users, "groups", auth.Groups, "any-user", auth.AnyUser)
 	}
 	if sched != nil {

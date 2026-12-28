@@ -25,6 +25,7 @@ import (
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/engine"
 	"src.erdely.in/mike/arcane-update/internal/notify"
+	"src.erdely.in/mike/arcane-update/internal/version"
 )
 
 const usageText = `usage: arcane-update [options]
@@ -40,6 +41,7 @@ const usageText = `usage: arcane-update [options]
                        (comma list of critical,high,medium,low,unknown; default: all)
       --no-notify      don't send the ntfy notification (when ARCANE_UPDATE_NTFY_TOPIC is set)
       --debug DIR      save every raw API response into DIR (for troubleshooting)
+      --version        print the version and exit
   -h, --help
 
 Server and key come from ARCANE_URL / ARCANE_API_KEY (or ARCANE_TOKEN; *_FILE reads
@@ -54,6 +56,7 @@ Notifications: ARCANE_UPDATE_NTFY_TOPIC (a topic, or https://server/topic), _SER
 
 type flags struct {
 	dryRun, yes, noRefresh, noFallback, noAutoPatch, noNotify bool
+	version                                                   bool
 	agents, severity, debugDir                                string
 }
 
@@ -76,6 +79,7 @@ func parseFlags(args []string, stderr io.Writer) (flags, error) {
 	fs.BoolVar(&f.noNotify, "no-notify", false, "")
 	fs.StringVar(&f.severity, "patch-severity", os.Getenv("PATCH_SEVERITY"), "")
 	fs.StringVar(&f.debugDir, "debug", "", "")
+	fs.BoolVar(&f.version, "version", false, "")
 	help := false
 	for _, n := range []string{"h", "help"} {
 		fs.BoolVar(&help, n, false, "")
@@ -209,6 +213,10 @@ func Run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if f.version {
+		fmt.Println("arcane-update " + version.String())
+		return 0
+	}
 	ui := newTermUI()
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -270,6 +278,7 @@ func run(ctx context.Context, c *arcane.Client, opt engine.Options, f flags, ui 
 		send()
 		return code
 	}
+	ui.Info("arcane-update " + version.String())
 	agents, err := eng.AgentList(ctx)
 	if err != nil {
 		ui.Error(err.Error())

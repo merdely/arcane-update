@@ -1,5 +1,5 @@
 .\" arcane-update(1) -- see README.md for the longer story.
-.TH ARCANE-UPDATE 1 "December 2026" "arcane-update" "User Commands"
+.TH ARCANE-UPDATE 1 "December 2026" "arcane-update 1.0.3" "User Commands"
 .SH NAME
 arcane-update \- update and patch containers across Arcane agents
 .SH SYNOPSIS
@@ -95,6 +95,13 @@ Save every raw API response in
 .IR DIR ,
 for troubleshooting.
 .TP
+.B \-\-version
+Print the version and exit.
+.B serve \-\-version
+does the same.
+The version is also the first line of every run's log, the first line the web
+UI logs at startup, and the footer of every page.
+.TP
 .BR \-h ", " \-\-help
 Show the options.
 .SH WEB UI
@@ -128,7 +135,11 @@ POSTs from other sites are refused.
 .B /healthz
 answers without authentication.
 .PP
-Every option can also be set in the environment as
+Every option but
+.B \-\-version
+and
+.B \-\-help
+can also be set in the environment as
 .BI \%ARCANE_UPDATE_ OPTION\fR,
 upper-cased with
 .B \-

@@ -19,6 +19,7 @@ import (
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/engine"
 	"src.erdely.in/mike/arcane-update/internal/notify"
+	"src.erdely.in/mike/arcane-update/internal/version"
 )
 
 // fakeArcane is a tiny Arcane: one agent with one standalone container that has an
@@ -689,7 +690,7 @@ func TestManPageCoversServe(t *testing.T) {
 	}
 	man := strings.ReplaceAll(string(b), `\-`, "-")
 	for _, fl := range regexp.MustCompile(`--[a-z][a-z-]+`).FindAllString(serveUsage, -1) {
-		if fl == "--help" {
+		if fl == "--help" || fl == "--version" {
 			continue
 		}
 		v := "ARCANE_UPDATE_" + strings.ToUpper(strings.ReplaceAll(fl[2:], "-", "_"))
@@ -722,5 +723,21 @@ func TestIconsAndLogo(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Errorf("page lacks %s", want)
 		}
+	}
+}
+
+func TestVersionShown(t *testing.T) {
+	hs := newHarness(t)
+	want := "arcane-update " + version.String()
+	if page := hs.do("GET", "/", nil).Body.String(); !strings.Contains(page, "<footer>"+want+"</footer>") {
+		t.Errorf("index has no version footer:\n%s", page)
+	}
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+	if ev := run.snapshot().Events; len(ev) == 0 || ev[0].Text != want {
+		t.Errorf("first log line: %+v", ev)
+	}
+	if page := hs.do("GET", "/runs/"+run.ID, nil).Body.String(); !strings.Contains(page, "<footer>"+want+"</footer>") {
+		t.Error("run page has no version footer")
 	}
 }

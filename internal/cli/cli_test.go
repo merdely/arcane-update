@@ -35,6 +35,11 @@ func TestFlags(t *testing.T) {
 	if _, err := parseFlags([]string{"extra"}, io.Discard); err == nil {
 		t.Error("extra argument accepted")
 	}
+	for _, v := range []string{"-version", "--version"} {
+		if f, err := parseFlags([]string{v}, io.Discard); err != nil || !f.version {
+			t.Errorf("%s: %+v %v", v, f, err)
+		}
+	}
 }
 
 func TestLoadConfigKeyFile(t *testing.T) {

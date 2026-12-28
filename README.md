@@ -24,6 +24,12 @@ both front ends), `internal/compose` and `internal/imageref` (compose rewriting
 and image-ref matching), `internal/cli` (the terminal front end) and `internal/web`
 (the web UI).
 
+`arcane-update --version` prints the version (`v1.0.3`, plus the commit when built
+from a git checkout, e.g. `v1.0.3 (c766cb9)`). It is also the first line of every
+run's log, the first line `serve` logs at startup, and the web UI's page footer.
+It lives in `internal/version` and is bumped with each release; tag the release
+commit to match (`git tag v1.0.3`).
+
 ## Web UI
 
 `arcane-update serve` does the same from a browser: pick agents and options, watch
