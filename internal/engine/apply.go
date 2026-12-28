@@ -179,50 +179,62 @@ func (e *Engine) upgradeAndRecord(ctx context.Context, c Candidate, conts []Cont
 	e.record(okSt, c.AgentName, c.Image, d)
 }
 
-// retarget switches a project's compose image: lines from from to its patched/upstream tag.
-func (e *Engine) retarget(ctx context.Context, eid, pid, from string, mode compose.Mode) error {
+// retarget switches a project's compose image: lines from from to its patched/upstream
+// tag. already is true when the file names only the target tag: an earlier run switched
+// it but the containers weren't recreated.
+func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mode compose.Mode) (already bool, err error) {
 	cc, err := e.C.ComposeContent(ctx, eid, pid)
 	if cc == "" {
 		if err != nil {
-			return fmt.Errorf("couldn't read compose file: %s", errText(err, 120))
+			return false, fmt.Errorf("couldn't read compose file: %s", errText(err, 120))
 		}
-		return fmt.Errorf("couldn't read compose file")
+		return false, fmt.Errorf("couldn't read compose file")
 	}
 	out, n := compose.Retarget(cc, from, mode, e.Opt.Suffix)
 	if n == 0 {
-		return fmt.Errorf("'%s' not in the main compose file; its image: lines are: %s", from, cut(strings.Join(compose.ImageLines(cc), ","), 200))
+		if target != "" && compose.Has(cc, target) {
+			return true, nil
+		}
+		return false, fmt.Errorf("'%s' not in the main compose file; its image: lines are: %s", from, cut(strings.Join(compose.ImageLines(cc), ","), 200))
 	}
 	if out == cc {
-		return nil
+		return false, nil
 	}
 	if err := e.UI.Step(ctx, "saving compose file…", func(ctx context.Context) error {
 		return e.C.SetComposeContent(ctx, eid, pid, out)
 	}); err != nil {
-		return fmt.Errorf("compose update failed: %s", errText(err, 160))
+		return false, fmt.Errorf("compose update failed: %s", errText(err, 160))
 	}
-	return nil
+	return false, nil
 }
 
 // switchProjects points every project in conts from img at its -patched / plain upstream
 // tag and queues a deploy. Returns the containers of projects that couldn't be switched.
 func (e *Engine) switchProjects(ctx context.Context, c Candidate, img string, mode compose.Mode, conts []ContRef, label string, okSt Status) []ContRef {
-	var want, to string
+	var target, to string
 	if mode == compose.Patch {
-		want, to = e.imageID(ctx, c.AgentID, imageref.Patched(img, e.Opt.Suffix)), "-"+e.Opt.Suffix
+		target, to = imageref.Patched(img, e.Opt.Suffix), "-"+e.Opt.Suffix
 	} else {
-		want, to = e.imageID(ctx, c.AgentID, imageref.Upstream(img, e.Opt.Suffix)), "upstream"
+		target, to = imageref.Upstream(img, e.Opt.Suffix), "upstream"
 	}
+	want := e.imageID(ctx, c.AgentID, target)
 	var failed []ContRef
 	for _, pid := range projectsOf(conts) {
 		p := e.projectName(c.AgentID, pid)
-		if err := e.retarget(ctx, c.AgentID, pid, img, mode); err != nil {
+		already, err := e.retarget(ctx, c.AgentID, pid, img, target, mode)
+		if err != nil {
 			e.record(Warn, c.AgentName, p, fmt.Sprintf("%s: couldn't switch compose (%s): %s", img, mode, err))
 			failed = append(failed, contsIn(conts, pid)...)
 			continue
 		}
+		how := "compose → " + to
+		if already {
+			how = "compose already → " + to
+			e.info("[%s] %s: compose file already uses %s; recreating its containers", c.AgentName, p, target)
+		}
 		e.queueDeploy(c.AgentID, pid, "up", deployItem{
 			agentName: c.AgentName, project: p, image: img, want: want, conts: contsIn(conts, pid),
-			okStatus: okSt, okDetail: fmt.Sprintf("%s; compose → %s, deployed %s", label, to, p),
+			okStatus: okSt, okDetail: fmt.Sprintf("%s; %s, deployed %s", label, how, p),
 			failPrefix: fmt.Sprintf("%s: compose switched (%s), but ", p, mode),
 		})
 	}

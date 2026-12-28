@@ -347,3 +347,26 @@ func TestDiscoverListsImagesOnce(t *testing.T) {
 		t.Error("image snapshot kept after discovery")
 	}
 }
+
+// The user's logseq case: an earlier run switched compose to -patched but the
+// container was never recreated, so it still runs the plain tag and keeps showing up
+// as a regular update. The compose file needs no edit; just deploy it.
+func TestComposeAlreadyPatched(t *testing.T) {
+	f := standard(t, false)
+	const want = "services:\n  audiobookshelf:\n    image: " + absRef + "-patched\n"
+	f.projects[0].Compose = want
+	e, _ := f.run(opts())
+	res := e.Results()
+	find(t, res, OK, absRef, "compose already → -patched, deployed abs")
+	for _, r := range res {
+		if r.Status == Warn || r.Status == Fail {
+			t.Errorf("unexpected %s: %s %s", r.Status, r.Target, r.Detail)
+		}
+	}
+	if got := f.compose("p1"); got != want {
+		t.Errorf("compose changed:\n%s", got)
+	}
+	if c := f.cont("audiobookshelf"); !strings.HasPrefix(c.ImageID, "sha256:patched") {
+		t.Errorf("audiobookshelf not on the patched image: %+v", c)
+	}
+}

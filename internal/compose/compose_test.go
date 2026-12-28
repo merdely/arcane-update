@@ -34,3 +34,17 @@ func TestImageLines(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestHas(t *testing.T) {
+	c := "services:\n  a:\n    image: \"ghcr.io/x/a:latest-patched\"  # note\n  b:\n    image: postgres\n"
+	for ref, want := range map[string]bool{
+		"ghcr.io/x/a:latest-patched":        true,
+		"ghcr.io/x/a:latest":                false,
+		"docker.io/library/postgres:latest": true,
+		"postgres:16":                       false,
+	} {
+		if got := Has(c, ref); got != want {
+			t.Errorf("Has(%q) = %v, want %v", ref, got, want)
+		}
+	}
+}

@@ -34,13 +34,8 @@ func Retarget(content, from string, mode Mode, suffix string) (string, int) {
 		if m == nil {
 			continue
 		}
-		pre, r, tail, q := m[1], m[2], "", ""
-		if loc := trailing.FindStringIndex(r); loc != nil {
-			tail, r = r[loc[0]:], r[:loc[0]]
-		}
-		if len(r) >= 2 && (r[0] == '"' || r[0] == '\'') && r[len(r)-1] == r[0] {
-			q, r = r[:1], r[1:len(r)-1]
-		}
+		pre := m[1]
+		r, q, tail := split(m[2])
 		if !imageref.Equal(r, from) {
 			continue
 		}
@@ -58,6 +53,30 @@ func Retarget(content, from string, mode Mode, suffix string) (string, int) {
 		n++
 	}
 	return strings.Join(lines, "\n"), n
+}
+
+// split takes an image: value apart into the ref, its quote character and whatever
+// trails it (spaces, a comment).
+func split(v string) (ref, quote, tail string) {
+	if loc := trailing.FindStringIndex(v); loc != nil {
+		tail, v = v[loc[0]:], v[:loc[0]]
+	}
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		quote, v = v[:1], v[1:len(v)-1]
+	}
+	return v, quote, tail
+}
+
+// Has reports whether an image: line refers to ref.
+func Has(content, ref string) bool {
+	for _, l := range strings.Split(content, "\n") {
+		if m := imageLine.FindStringSubmatch(l); m != nil {
+			if r, _, _ := split(m[2]); imageref.Equal(r, ref) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ImageLines lists the values of every image: line (for error messages).
