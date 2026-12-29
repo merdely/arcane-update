@@ -1,5 +1,7 @@
 {{template "top" .Run.ID}}{{template "header" .User}}
 {{$r := .Run}}
+<div class="runpage">
+<div class="runtop">
 <section class="card">
   <h1>Run {{$r.ID}} <span class="phase {{$r.Phase}}">{{$r.Phase}}</span></h1>
   <p>Started {{if $r.Trigger}}by the schedule{{else}}by {{$r.User}}{{end}} at {{when $r.Started}}{{if not $r.Finished.IsZero}}, finished {{when $r.Finished}} ({{took $r.Started $r.Finished}}){{end}}.
@@ -7,7 +9,8 @@
   <p class="hint">Agents: {{if $r.Agents}}{{join $r.Agents ", "}}{{else if $r.Options.Agents}}{{join $r.Options.Agents ", "}}{{else}}all{{end}} ·
      re-check registries: {{if $r.Options.Refresh}}yes{{else}}no{{end}} ·
      auto-patch: {{if $r.Options.AutoPatch}}yes{{if $r.Options.Severity}} ({{$r.Options.Severity}}){{end}}{{else}}no{{end}} ·
-     fallback: {{$r.Options.Fallback}}</p>
+     fallback: {{$r.Options.Fallback}}{{if $r.Options.Yes}} ·
+     applies everything found without asking{{end}}</p>
   {{with $r.Note}}<p><strong>{{.}}</strong></p>{{end}}
   {{if not $r.Phase.Final}}
   <form method="post" action="/runs/{{$r.ID}}/cancel" class="inline"><button class="danger" type="submit">Cancel run</button></form>
@@ -71,11 +74,14 @@
 </section>
 {{end}}{{end}}
 
-<section>
-  <h2>Log</h2>
+</div>
+<section class="logbox">
+  <div class="loghead"><h2>Log</h2>
+    <label hidden><input type="checkbox" id="follow" checked> follow the log</label></div>
   <ol id="log" class="log" data-last="{{.Last}}"{{if not $r.Phase.Final}} data-events="{{.Events}}"{{end}}>
   {{range $r.Events}}{{if ne .Kind "phase"}}<li class="{{.Kind}}" data-seq="{{.Seq}}"{{if .Ref}} data-ref="{{.Ref}}"{{end}}><time>{{.Time.Local.Format "15:04:05"}}</time> {{if .Result}}{{icon .Result.Status}} [{{.Result.Agent}}] {{end}}{{.Text}}</li>{{end}}{{end}}
   </ol>
 </section>
-<p><a href="/">← all runs</a> · <a href="/runs/{{$r.ID}}/json">JSON</a></p>
+<p class="runlinks"><a href="/">← all runs</a> · <a href="/runs/{{$r.ID}}/json">JSON</a></p>
+</div>
 {{template "bottom"}}

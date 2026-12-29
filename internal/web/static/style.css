@@ -42,3 +42,22 @@ th { color: var(--muted); font-weight: 600; font-size: .9em; }
 .log .stepdone, .log .info { color: var(--muted); }
 .log .ask { color: var(--warn); font-weight: 600; }
 .noauth { color: #fff; background: var(--fail); border-radius: 4px; padding: 0 .4rem; font-size: .8rem; font-weight: 700; }
+.loghead { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.loghead label { color: var(--muted); font-size: .9em; }
+.runlinks { margin: .6rem 0 0; }
+fieldset > label.yes { margin-top: .5rem; }
+
+/* Run page: on a screen tall enough, the page fits the window. The run's status,
+   question and choices stay on top (scrolling on their own if they're long), the
+   links and footer at the bottom, and the log fills the rest and scrolls inside. */
+@media (min-height: 520px) {
+  body:has(.runpage) { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  body:has(.runpage) > header, body:has(.runpage) > footer { flex: none; }
+  body:has(.runpage) > footer { padding: .5rem 1.2rem; width: 100%; }
+  body:has(.runpage) > main { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; padding-bottom: .6rem; }
+  .runpage { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .runtop { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
+  .logbox { flex: 1 1 0; min-height: 12rem; display: flex; flex-direction: column; }
+  .logbox .log { flex: 1; min-height: 0; overflow-y: auto; }
+  .runlinks { flex: none; }
+}

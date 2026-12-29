@@ -130,6 +130,17 @@ A run whose updates get no choice within
 .B \-\-choose\-timeout
 ends without applying anything.
 .PP
+.I "Apply everything found without asking"
+is the web's
+.BR \-\-yes :
+the run applies every update it finds, and a fallback of
+.I ask me
+becomes
+.IR "switch to the unpatched image" .
+The form remembers its last use in a cookie, as does the run page's
+.I "follow the log"
+toggle, which keeps the newest log line in view.
+.PP
 It has no login of its own.
 A reverse proxy authenticates users (OIDC through forward-auth with Authentik,
 Authelia, oauth2-proxy, ...) and passes the user name, and optionally groups, in

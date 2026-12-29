@@ -185,7 +185,7 @@ type indexData struct {
 	Runs     []*Run
 	Agents   []arcane.Agent
 	AgentErr string
-	Opt      engine.Options
+	Prefs    Prefs
 	Sev      []string
 	Schedule *Schedule
 	NextRun  time.Time
@@ -195,7 +195,7 @@ type indexData struct {
 var severities = []string{"critical", "high", "medium", "low", "unknown"}
 
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
-	d := indexData{User: userOf(r), Opt: s.cfg.Base, Sev: severities, Schedule: s.cfg.Schedule}
+	d := indexData{User: userOf(r), Prefs: readPrefs(r, defaultPrefs(s.cfg.Base)), Sev: severities, Schedule: s.cfg.Schedule}
 	if s.cfg.Notify != nil {
 		d.Notify = s.cfg.Notify.String() + " (" + string(s.cfg.Notify.When) + ")"
 	}
@@ -288,14 +288,20 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opt := RunOptions{Refresh: r.Form.Get("refresh") != "", AutoPatch: r.Form.Get("autopatch") != "",
-		Fallback: engine.Fallback(r.Form.Get("fallback"))}
-	if !slices.Contains([]engine.Fallback{engine.FallbackAsk, engine.FallbackAlways, engine.FallbackNever}, opt.Fallback) {
+		Fallback: engine.Fallback(r.Form.Get("fallback")), Yes: r.Form.Get("yes") != ""}
+	if !validFallback(opt.Fallback) {
 		s.fail(w, r, http.StatusBadRequest, "bad fallback")
 		return
 	}
 	for _, a := range r.Form["agent"] {
 		if a = strings.TrimSpace(a); a != "" {
 			opt.Agents = append(opt.Agents, a)
+		}
+	}
+	prefs := Prefs{Refresh: opt.Refresh, AutoPatch: opt.AutoPatch, Yes: opt.Yes, Fallback: opt.Fallback}
+	for _, a := range r.Form["known"] { // every agent the form listed
+		if a = strings.TrimSpace(a); a != "" && !slices.Contains(opt.Agents, a) {
+			prefs.Skip = append(prefs.Skip, a)
 		}
 	}
 	var sev []string
@@ -313,6 +319,11 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	if len(sev) < len(severities) {
 		opt.Severity = strings.Join(sev, ",")
 	}
+	prefs.Severity = sev
+	if opt.Yes && opt.Fallback == engine.FallbackAsk {
+		opt.Fallback = engine.FallbackAlways // like the CLI's --yes: nobody is there to ask
+	}
+	writePrefs(w, r, prefs) // even when busy: the form keeps what was just picked
 
 	run, busy := s.begin(u.Name, opt, "")
 	if busy != nil {
@@ -400,9 +411,14 @@ func (s *Server) execute(ctx context.Context, run *Run) {
 	}
 	wait := s.cfg.ChooseTimeout
 	var ch choice
-	if scheduled && s.cfg.Schedule.Mode == ModeApply {
-		run.Info(fmt.Sprintf("found %d update(s); the schedule applies them all", len(cands)))
-		ch = choice{user: TriggerSchedule}
+	if auto := scheduled && s.cfg.Schedule.Mode == ModeApply; auto || ro.Yes {
+		if auto {
+			run.Info(fmt.Sprintf("found %d update(s); the schedule applies them all", len(cands)))
+			ch = choice{user: TriggerSchedule}
+		} else {
+			run.Info(fmt.Sprintf("found %d update(s); applying them all without asking", len(cands)))
+			ch = choice{user: run.User}
+		}
 		for i := range cands {
 			ch.apply = append(ch.apply, i)
 		}
@@ -586,7 +602,6 @@ var funcs = template.FuncMap{
 		return b.Sub(a).Round(time.Second).String()
 	},
 	"join": strings.Join,
-	"has":  func(list string, v string) bool { return list == "" || slices.Contains(strings.Split(list, ","), v) },
 	"inc":  func(i int) int { return i + 1 },
 	"cnt":  func(m map[engine.Status]int, st string) int { return m[engine.Status(st)] },
 	"conts": func(cs []engine.ContRef) string {

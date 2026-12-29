@@ -42,6 +42,16 @@ are kept in `~/.local/state/arcane-update/runs/` (`--state-dir`), and each run's
 `/runs/<id>/json` has the full record. A run that finds updates and gets no choice
 within an hour ends without applying anything.
 
+"Apply everything found without asking" is the web's `--yes`: the run applies every
+update it finds without waiting for a choice, and "ask me" for a failed re-patch
+becomes "switch to the unpatched image". The find-updates form remembers its last
+use in a cookie (options, severities, fallback, that checkbox, and which agents
+were unchecked; agents added later start out checked).
+
+On a run page the status, question and choices stay at the top and the log scrolls
+in its own box below them. "Follow the log" (on by default, also remembered) keeps
+the newest line in view; scroll up and it pauses until you're back at the end.
+
 It has no login of its own. Run it behind a reverse proxy that authenticates users
 with OIDC through forward-auth (Authelia, Authentik, oauth2-proxy, …) and passes
 the user in `Remote-User` (and groups in `Remote-Groups`). Then:

@@ -43,6 +43,7 @@ type RunOptions struct {
 	AutoPatch bool            `json:"autoPatch"`
 	Severity  string          `json:"severity,omitempty"`
 	Fallback  engine.Fallback `json:"fallback"`
+	Yes       bool            `json:"yes,omitempty"` // apply everything found without asking (the CLI's --yes)
 }
 
 // Run is one scan (and maybe apply) started from the web UI. It is the engine's UI:

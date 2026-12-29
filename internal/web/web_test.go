@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -739,5 +740,101 @@ func TestVersionShown(t *testing.T) {
 	}
 	if page := hs.do("GET", "/runs/"+run.ID, nil).Body.String(); !strings.Contains(page, "<footer>"+want+"</footer>") {
 		t.Error("run page has no version footer")
+	}
+}
+
+// The "Find updates" form starts out as it was last used in this browser.
+func TestFormRemembered(t *testing.T) {
+	hs := newHarness(t)
+	page := hs.do("GET", "/", nil).Body.String()
+	for _, want := range []string{`name="agent" value="j1" checked`, `name="known" value="j1"`, `name="refresh" value="1" checked`,
+		`name="severity" value="low" checked`, `<option value="ask" selected>`, `name="yes" value="1" >`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("fresh form lacks %s", want)
+		}
+	}
+
+	w := hs.do("POST", "/runs", url.Values{"known": {"j1", "gone"}, "agent": {"gone"}, "autopatch": {"1"},
+		"severity": {"critical", "high"}, "fallback": {"never"}})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	waitOver(t, hs.s.find(strings.TrimPrefix(w.Header().Get("Location"), "/runs/")))
+	var ck *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == prefsCookie {
+			ck = c
+		}
+	}
+	if ck == nil || !ck.HttpOnly || !ck.Secure || ck.SameSite != http.SameSiteLaxMode || ck.MaxAge < 86400 {
+		t.Fatalf("prefs cookie: %+v", ck)
+	}
+	if v, _ := url.ParseQuery(ck.Value); !slices.Equal(v["skip"], []string{"j1"}) || v.Get("yes") != "0" {
+		t.Errorf("prefs cookie value: %v", v)
+	}
+	page = hs.do("GET", "/", nil, "Cookie", ck.Name+"="+ck.Value).Body.String()
+	for _, want := range []string{`name="agent" value="j1">`, `name="refresh" value="1" >`, `name="autopatch" value="1" checked`,
+		`name="severity" value="high" checked`, `name="severity" value="low" >`, `<option value="never" selected>`, `<option value="ask">`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("remembered form lacks %s", want)
+		}
+	}
+
+	// junk in the cookie keeps the defaults
+	page = hs.do("GET", "/", nil, "Cookie", prefsCookie+"=fallback=rm%20-rf&severity=evil&refresh=maybe").Body.String()
+	for _, want := range []string{`<option value="ask" selected>`, `name="refresh" value="1" checked`, `name="agent" value="j1" checked`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("form with a junk cookie lacks %s", want)
+		}
+	}
+	if strings.Contains(page, "evil") || strings.Contains(page, `name="severity" value="low" checked`) {
+		t.Error("junk severity used")
+	}
+}
+
+// "apply everything found without asking" is the CLI's --yes.
+func TestApplyWithoutAsking(t *testing.T) {
+	hs := newHarness(t)
+	w := hs.do("POST", "/runs", url.Values{"refresh": {"1"}, "fallback": {"ask"}, "yes": {"1"}})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	run := hs.s.find(strings.TrimPrefix(w.Header().Get("Location"), "/runs/"))
+	waitOver(t, run)
+	snap := run.snapshot()
+	if snap.Phase != Done || snap.AppliedBy != "alice" || hs.fake.updated != 1 {
+		t.Fatalf("phase %s, applied by %q, %d updated", snap.Phase, snap.AppliedBy, hs.fake.updated)
+	}
+	if !snap.Options.Yes || snap.Options.Fallback != engine.FallbackAlways {
+		t.Errorf("options: %+v", snap.Options)
+	}
+	var sawChoosing, sawNote bool
+	for _, e := range snap.Events {
+		sawChoosing = sawChoosing || (e.Kind == "phase" && e.Text == string(Choosing))
+		sawNote = sawNote || strings.Contains(e.Text, "applying them all without asking")
+	}
+	if sawChoosing || !sawNote {
+		t.Errorf("choosing: %v, note: %v", sawChoosing, sawNote)
+	}
+	if page := hs.do("GET", "/runs/"+run.ID, nil).Body.String(); !strings.Contains(page, "applies everything found without asking") {
+		t.Error("run page doesn't say it applied without asking")
+	}
+}
+
+// The run page's parts the layout and the follow toggle rely on.
+func TestRunPageLayout(t *testing.T) {
+	hs := newHarness(t)
+	run := hs.start()
+	waitPhase(t, run, Choosing)
+	page := hs.do("GET", "/runs/"+run.ID, nil).Body.String()
+	order := []string{`<div class="runpage">`, `<div class="runtop">`, `Apply selected`, `<section class="logbox">`,
+		`id="follow" checked`, `<ol id="log"`, `class="runlinks"`, `</div>`, `<footer>`}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(page[at:], want)
+		if i < 0 {
+			t.Fatalf("run page lacks %s after offset %d", want, at)
+		}
+		at += i + len(want)
 	}
 }

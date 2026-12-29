@@ -11,25 +11,28 @@
     <fieldset>
       <legend>Agents</legend>
       {{if .AgentErr}}<p class="err">{{.AgentErr}}</p>{{end}}
-      {{range .Agents}}<label><input type="checkbox" name="agent" value="{{.ID}}" checked> {{.Name}}{{if and .Status (ne .Status "online")}} <small>({{.Status}})</small>{{end}}</label>{{end}}
+      {{range .Agents}}<label><input type="checkbox" name="agent" value="{{.ID}}"{{if $.Prefs.AgentChecked .ID}} checked{{end}}> {{.Name}}{{if and .Status (ne .Status "online")}} <small>({{.Status}})</small>{{end}}</label><input type="hidden" name="known" value="{{.ID}}">{{end}}
       <p class="hint">Unchecking every agent means all of them.</p>
     </fieldset>
     <fieldset>
       <legend>Options</legend>
-      <label><input type="checkbox" name="refresh" value="1" {{if .Opt.Refresh}}checked{{end}}> re-check registries first</label>
-      <label><input type="checkbox" name="autopatch" value="1" {{if .Opt.AutoPatch}}checked{{end}}> scan new images and patch fixable OS vulnerabilities</label>
+      <label><input type="checkbox" name="refresh" value="1" {{if .Prefs.Refresh}}checked{{end}}> re-check registries first</label>
+      <label><input type="checkbox" name="autopatch" value="1" {{if .Prefs.AutoPatch}}checked{{end}}> scan new images and patch fixable OS vulnerabilities</label>
       <div class="row">Patch for severities:
-        {{$sev := .Opt.Severity}}{{range .Sev}}<label><input type="checkbox" name="severity" value="{{.}}" {{if has $sev .}}checked{{end}}> {{.}}</label>{{end}}
+        {{range .Sev}}<label><input type="checkbox" name="severity" value="{{.}}" {{if $.Prefs.Checked .}}checked{{end}}> {{.}}</label>{{end}}
       </div>
       <label>When re-patching a <code>-patched</code> image fails:
         <select name="fallback">
-          <option value="ask" selected>ask me</option>
-          <option value="always">switch to the unpatched image</option>
-          <option value="never">stay on the old patched image</option>
+          <option value="ask"{{if eq .Prefs.Fallback "ask"}} selected{{end}}>ask me</option>
+          <option value="always"{{if eq .Prefs.Fallback "always"}} selected{{end}}>switch to the unpatched image</option>
+          <option value="never"{{if eq .Prefs.Fallback "never"}} selected{{end}}>stay on the old patched image</option>
         </select>
       </label>
+      <label class="yes"><input type="checkbox" name="yes" value="1" {{if .Prefs.Yes}}checked{{end}}> apply everything found without asking (like <code>--yes</code>;
+        “ask me” above then switches to the unpatched image)</label>
     </fieldset>
-    <p class="hint">Nothing changes until you pick updates from the list this finds.</p>
+    <p class="hint">Unless “apply everything found” is checked, nothing changes until you pick updates from the list this finds.
+      This form remembers your choices in this browser.</p>
     <button type="submit">Find updates</button>
   </form>
 </section>
