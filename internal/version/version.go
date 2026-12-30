@@ -8,7 +8,7 @@ import (
 
 // Version is the release, bumped with each one. A build can override it with
 // -ldflags "-X src.erdely.in/mike/arcane-update/internal/version.Version=…".
-var Version = "1.1.0"
+var Version = "1.2.0"
 
 // String is "v1.0.3", plus the commit when the binary was built from a git checkout
 // ("v1.0.3 (c766cb9)", "v1.0.3 (c766cb9, modified)").
