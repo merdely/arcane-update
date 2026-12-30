@@ -77,7 +77,8 @@
 </div>
 <section class="logbox">
   <div class="loghead"><h2>Log</h2>
-    <label hidden><input type="checkbox" id="follow" checked> follow the log</label></div>
+    <span class="logtools"><label hidden><input type="checkbox" id="follow" checked> follow the log</label>
+    <button type="button" id="expand" class="secondary" aria-pressed="false" title="Show only the log (Esc to go back)" hidden>Expand</button></span></div>
   <ol id="log" class="log" data-last="{{.Last}}"{{if not $r.Phase.Final}} data-events="{{.Events}}"{{end}}>
   {{range $r.Events}}{{if ne .Kind "phase"}}<li class="{{.Kind}}" data-seq="{{.Seq}}"{{if .Ref}} data-ref="{{.Ref}}"{{end}}><time>{{.Time.Local.Format "15:04:05"}}</time> {{if .Result}}{{icon .Result.Status}} [{{.Result.Agent}}] {{end}}{{.Text}}</li>{{end}}{{end}}
   </ol>

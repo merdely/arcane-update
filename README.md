@@ -51,6 +51,9 @@ were unchecked; agents added later start out checked).
 On a run page the status, question and choices stay at the top and the log scrolls
 in its own box below them. "Follow the log" (on by default, also remembered) keeps
 the newest line in view; scroll up and it pauses until you're back at the end.
+"Expand" lets the log take the whole run area ("Collapse" or Esc brings the rest
+back; remembered too). A page with a question or the update list to choose from
+always opens collapsed.
 
 It has no login of its own. Run it behind a reverse proxy that authenticates users
 with OIDC through forward-auth (Authelia, Authentik, oauth2-proxy, …) and passes

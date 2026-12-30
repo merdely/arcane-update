@@ -828,7 +828,7 @@ func TestRunPageLayout(t *testing.T) {
 	waitPhase(t, run, Choosing)
 	page := hs.do("GET", "/runs/"+run.ID, nil).Body.String()
 	order := []string{`<div class="runpage">`, `<div class="runtop">`, `Apply selected`, `<section class="logbox">`,
-		`id="follow" checked`, `<ol id="log"`, `class="runlinks"`, `</div>`, `<footer>`}
+		`id="follow" checked`, `id="expand"`, `<ol id="log"`, `class="runlinks"`, `</div>`, `<footer>`}
 	at := 0
 	for _, want := range order {
 		i := strings.Index(page[at:], want)

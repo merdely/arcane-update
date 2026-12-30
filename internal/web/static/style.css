@@ -44,6 +44,10 @@ th { color: var(--muted); font-weight: 600; font-size: .9em; }
 .noauth { color: #fff; background: var(--fail); border-radius: 4px; padding: 0 .4rem; font-size: .8rem; font-weight: 700; }
 .loghead { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
 .loghead label { color: var(--muted); font-size: .9em; }
+.logtools { display: inline-flex; align-items: center; gap: 1rem; }
+.logtools button { padding: .15rem .7rem; font-size: .85em; }
+/* expanded: the log takes the whole run area; the run's details are one click away */
+.runpage.expanded .runtop { display: none; }
 .runlinks { margin: .6rem 0 0; }
 fieldset > label.yes { margin-top: .5rem; }
 
