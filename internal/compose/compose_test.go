@@ -82,3 +82,18 @@ func TestPullingService(t *testing.T) {
 		t.Errorf("every_12h: %q %q", s, p)
 	}
 }
+
+func TestMove(t *testing.T) {
+	in := "services:\n  a:\n    image: \"ghcr.io/atuinsh/atuin:18.29-patched\"  # pinned\n  b:\n    image: atuinsh/atuin:18.29\n"
+	got, n := Move(in, "ghcr.io/atuinsh/atuin:18.29-patched", "18.30-patched")
+	want := "services:\n  a:\n    image: \"ghcr.io/atuinsh/atuin:18.30-patched\"  # pinned\n  b:\n    image: atuinsh/atuin:18.29\n"
+	if got != want || n != 1 {
+		t.Errorf("got %q (%d)", got, n)
+	}
+	if got, n := Move("    image: postgres\n", "docker.io/library/postgres:latest", "19"); got != "    image: postgres:19\n" || n != 1 {
+		t.Errorf("untagged: %q (%d)", got, n)
+	}
+	if got, n := Move("    image: reg:5000/app:2\n", "reg:5000/app:2", "3"); got != "    image: reg:5000/app:3\n" || n != 1 {
+		t.Errorf("registry port: %q (%d)", got, n)
+	}
+}

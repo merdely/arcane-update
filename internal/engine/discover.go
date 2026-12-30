@@ -9,6 +9,7 @@ import (
 
 	"src.erdely.in/mike/arcane-update/internal/arcane"
 	"src.erdely.in/mike/arcane-update/internal/imageref"
+	"src.erdely.in/mike/arcane-update/internal/tags"
 )
 
 // AgentList returns the enabled agents, filtered by Options.Agents.
@@ -104,8 +105,15 @@ func (e *Engine) discoverAgent(ctx context.Context, a arcane.Agent) []Candidate 
 	for _, g := range groupByImage(ul, func(c arcane.Container) bool {
 		return c.UpdateInfo != nil && c.UpdateInfo.HasUpdate && !c.UpdateInfo.Blocked && !imageref.IsPatched(c.Image, e.Opt.Suffix)
 	}) {
-		out = append(out, Candidate{AgentID: eid, AgentName: en, Kind: Regular, Image: g.image,
-			Info: updateText(*g.conts[0].UpdateInfo), Containers: mapSlice(g.conts, refOf)})
+		u := *g.conts[0].UpdateInfo
+		cd := Candidate{AgentID: eid, AgentName: en, Kind: Regular, Image: g.image,
+			Info: updateText(u), Containers: mapSlice(g.conts, refOf)}
+		// a service that follows version tags (updater.strategy: tag): Arcane found a newer tag
+		if u.UpdateType == "tag" && u.LatestVersion != "" && u.LatestVersion != imageref.Tag(g.image) {
+			cd.NewTag = u.LatestVersion
+			cd.Info = imageref.Tag(g.image) + " → " + u.LatestVersion + " (new tag)"
+		}
+		out = append(out, cd)
 	}
 
 	// patched images: check their *upstream* ref. Arcane treats -patched tags as local
@@ -115,6 +123,12 @@ func (e *Engine) discoverAgent(ctx context.Context, a arcane.Agent) []Candidate 
 		img := g.image
 		up := imageref.Upstream(img, e.Opt.Suffix)
 		conts := mapSlice(g.conts, refOf)
+		if nt := e.newerTag(ctx, en, up, g.conts[0].Labels); nt != "" {
+			out = append(out, Candidate{AgentID: eid, AgentName: en, Kind: Patched, Image: img,
+				Upstream: imageref.WithTag(up, nt), NewTag: nt, Containers: conts,
+				Info: "upstream " + imageref.Tag(up) + " → " + nt + " (new tag)"})
+			continue
+		}
 		info, skip := e.patchedStatus(ctx, eid, img, up, conts, cl)
 		if skip {
 			e.record(Skip, en, img, "patched; upstream already current")
@@ -123,6 +137,30 @@ func (e *Engine) discoverAgent(ctx context.Context, a arcane.Agent) []Candidate 
 		out = append(out, Candidate{AgentID: eid, AgentName: en, Kind: Patched, Image: img, Upstream: up, Info: info, Containers: conts})
 	}
 	return out
+}
+
+// newerTag is the newer version tag a -patched service's upstream should move to, when
+// its labels make it follow version tags ("" otherwise, or when its tag is the newest).
+// Arcane can't tell: it only checks the local -patched tag.
+func (e *Engine) newerTag(ctx context.Context, en, up string, labels map[string]string) string {
+	follows, err := tags.Follows(up, labels)
+	if err != nil {
+		e.warn("[%s] %s", en, err)
+		return ""
+	}
+	if !follows || e.Tags == nil {
+		return ""
+	}
+	var nt string
+	err = e.UI.Step(ctx, fmt.Sprintf("[%s] checking %s for newer tags…", en, imageref.Repo(up)), func(ctx context.Context) (err error) {
+		nt, err = tags.Newer(ctx, e.Tags, up, labels)
+		return err
+	})
+	if err != nil {
+		e.warn("[%s] %s; checking the current tag only", en, errText(err, 200))
+		return ""
+	}
+	return nt
 }
 
 // patchedStatus explains why a -patched image needs work, or says to skip it.

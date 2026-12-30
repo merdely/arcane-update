@@ -23,10 +23,21 @@ var (
 )
 
 // Retarget rewrites every image: line that refers to from (docker.io/, library/ and an
-// implicit :latest don't matter; the file keeps its own spelling). It returns the new
-// content and how many lines changed.
+// implicit :latest don't matter; the file keeps its own spelling) to its -suffix tag
+// (Patch) or back to the plain tag (Unpatch). It returns the new content and how many
+// lines changed.
 func Retarget(content, from string, mode Mode, suffix string) (string, int) {
-	sfx := "-" + suffix
+	to := imageref.Upstream(from, suffix)
+	if mode == Patch {
+		to = imageref.Patched(from, suffix)
+	}
+	return Move(content, from, imageref.Tag(to))
+}
+
+// Move gives every image: line that refers to from the tag tag, keeping the line's
+// spelling of the repository, its quotes and its comment. It returns the new content
+// and how many lines changed.
+func Move(content, from, tag string) (string, int) {
 	lines := strings.Split(content, "\n")
 	n := 0
 	for i, l := range lines {
@@ -39,17 +50,7 @@ func Retarget(content, from string, mode Mode, suffix string) (string, int) {
 		if !imageref.Equal(r, from) {
 			continue
 		}
-		to := r
-		if mode == Patch {
-			if imageref.HasTag(r) {
-				to = r + sfx
-			} else {
-				to = r + ":latest" + sfx
-			}
-		} else {
-			to = strings.TrimSuffix(r, sfx)
-		}
-		lines[i] = pre + q + to + q + tail
+		lines[i] = pre + q + imageref.WithTag(r, tag) + q + tail
 		n++
 	}
 	return strings.Join(lines, "\n"), n

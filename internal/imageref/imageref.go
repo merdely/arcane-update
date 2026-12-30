@@ -68,6 +68,20 @@ func Repo(ref string) string {
 	return ref
 }
 
+// Tag is ref's tag ("latest" when it has none; "" for a digest-pinned ref).
+func Tag(ref string) string {
+	if strings.Contains(ref, "@") {
+		return ""
+	}
+	if !HasTag(ref) {
+		return "latest"
+	}
+	return ref[strings.LastIndex(ref, ":")+1:]
+}
+
+// WithTag is ref with its tag (or digest) replaced by tag.
+func WithTag(ref, tag string) string { return Repo(ref) + ":" + tag }
+
 var imageIDRe = regexp.MustCompile(`^(sha256:)?[0-9a-f]{64}$`)
 
 // IsImageID reports whether s is a bare image ID rather than a reference. Docker lists a

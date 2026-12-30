@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"src.erdely.in/mike/arcane-update/internal/arcane"
+	"src.erdely.in/mike/arcane-update/internal/tags"
 )
 
 // Fallback says what to do when patching a -patched image's new upstream fails.
@@ -69,7 +70,8 @@ type Candidate struct {
 	AgentName  string    `json:"agentName"`
 	Kind       Kind      `json:"kind"`
 	Image      string    `json:"image"`
-	Upstream   string    `json:"upstream,omitempty"` // for Patched
+	Upstream   string    `json:"upstream,omitempty"` // for Patched: the upstream to patch (the new tag's, when NewTag is set)
+	NewTag     string    `json:"newTag,omitempty"`   // a newer version tag the service follows (updater.strategy: tag)
 	Info       string    `json:"info"`               // e.g. "2.38.0 → 2.39.0"
 	Containers []ContRef `json:"containers"`
 }
@@ -109,6 +111,9 @@ type Engine struct {
 	C   *arcane.Client
 	Opt Options
 	UI  UI
+	// Tags lists a repository's tags, for -patched services that follow version tags
+	// (Arcane only checks their local -patched tag). Default: the image's registry.
+	Tags tags.Lister
 
 	mu       sync.Mutex
 	results  []Result
@@ -135,7 +140,7 @@ func New(c *arcane.Client, opt Options, ui UI) *Engine {
 			*p.v = *p.def
 		}
 	}
-	return &Engine{C: c, Opt: opt, UI: ui, projects: map[string][]arcane.Project{},
+	return &Engine{C: c, Opt: opt, UI: ui, Tags: tags.Registry{}.List, projects: map[string][]arcane.Project{},
 		imgSnap: map[string][]arcane.Image{}}
 }
 

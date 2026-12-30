@@ -20,6 +20,7 @@ type Agent struct {
 type UpdateInfo struct {
 	HasUpdate      bool   `json:"hasUpdate"`
 	Blocked        bool   `json:"blocked"`
+	UpdateType     string `json:"updateType"` // "digest", or "tag" when LatestVersion is a newer tag
 	CurrentVersion string `json:"currentVersion"`
 	LatestVersion  string `json:"latestVersion"`
 	CurrentDigest  string `json:"currentDigest"`

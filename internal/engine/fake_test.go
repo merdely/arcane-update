@@ -29,6 +29,10 @@ type fake struct {
 	vulns    map[string][]arcane.Vulnerability // image ID → findings (default: one fixable)
 	patches  []arcane.PatchRecord              // newest first
 	created  map[string]string                 // container ID → Config.Image (when the list shows something else)
+	tags     map[string][]string               // repository → its registry tags
+	tagErr   error                             // listing tags fails
+	listed   []string                          // repositories whose tags were listed
+	ui       *testUI
 
 	// knobs
 	failPatch    bool // patch records end up failed
@@ -385,7 +389,17 @@ func (f *fake) run(opt Options) (*Engine, []Candidate) {
 	c.HTTP = &http.Client{Transport: handlerTransport{f}}
 	opt.PollInterval = time.Millisecond
 	ui := &testUI{}
+	f.ui = ui
 	e := New(c, opt, ui)
+	e.Tags = func(_ context.Context, ref string) ([]string, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.listed = append(f.listed, imageref.Repo(ref))
+		if f.tagErr != nil {
+			return nil, f.tagErr
+		}
+		return f.tags[imageref.Repo(ref)], nil
+	}
 	ctx := context.Background()
 	agents, err := e.AgentList(ctx)
 	if err != nil {
@@ -401,4 +415,10 @@ func (f *fake) run(opt Options) (*Engine, []Candidate) {
 		}
 	})
 	return e, cands
+}
+
+func (f *fake) uiLines() []string {
+	f.ui.mu.Lock()
+	defer f.ui.mu.Unlock()
+	return append([]string(nil), f.ui.lines...)
 }

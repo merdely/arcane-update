@@ -173,5 +173,29 @@ fails with the same advice instead of trying a deploy that can't work. Arcane le
 a service's `pull_policy` override the policy the deploy asks for. Remove the line
 or set it to `missing` to have the service patched.
 
+### Pinned versions
+
+Images pinned to a version (`atuin:18.29`) normally only get new digests of that
+tag. To follow newer version tags, give the compose service Arcane's updater labels:
+
+```yaml
+    labels:
+      com.getarcaneapp.arcane.updater.strategy: tag
+      # optional: com.getarcaneapp.arcane.updater.constraint: '<19'
+      # optional: com.getarcaneapp.arcane.updater.tag-pattern: '(?P<version>\d+\.\d+)-alpine'
+```
+
+Without a constraint a service stays within its major version (its minor for `0.x`),
+and a tag only moves to tags with as many parts (`18.29` → `18.30`, not `18.30.1`).
+Such a service is updated like any other: the new tag is pulled, scanned and, with
+fixable vulnerabilities, patched, and compose moves to `<new tag>-patched` (or to the
+plain new tag when there's nothing to fix). With `--yes` that happens without asking.
+
+For plain tags Arcane finds the newer tag. For `-patched` ones it only checks the local
+build, so arcane-update reads the service's labels and lists the upstream's tags
+itself, from the registry: anonymously, or with the credentials in your Docker config
+(`~/.docker/config.json` "auths", or `$DOCKER_CONFIG`). Selection is Arcane's own tag
+policy code, so both pick the same tag.
+
 Options: `--no-auto-patch` (old behaviour), `--patch-severity critical,high`
 (only these severities trigger a patch).

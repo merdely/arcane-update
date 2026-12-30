@@ -200,11 +200,12 @@ func pullBlocked(cc, ref string, already bool) error {
 	return nil
 }
 
-// retarget switches a project's compose image: lines from from to its patched/upstream
-// tag. already is true when the file names only the target tag: an earlier run switched
-// it but the containers weren't recreated. Switching to -patched is refused (a
-// *pullPolicyError) when the service's pull_policy would pull it on every deploy.
-func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mode compose.Mode) (already bool, err error) {
+// retarget switches a project's compose image: lines from from to target (same
+// repository, another tag). already is true when the file names only target: an earlier
+// run switched it but the containers weren't recreated. Switching to a -patched tag is
+// refused (a *pullPolicyError) when the service's pull_policy would pull it on every
+// deploy.
+func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string) (already bool, err error) {
 	cc, err := e.C.ComposeContent(ctx, eid, pid)
 	if cc == "" {
 		if err != nil {
@@ -212,10 +213,11 @@ func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mo
 		}
 		return false, fmt.Errorf("couldn't read compose file")
 	}
-	out, n := compose.Retarget(cc, from, mode, e.Opt.Suffix)
+	local := imageref.IsPatched(target, e.Opt.Suffix)
+	out, n := compose.Move(cc, from, imageref.Tag(target))
 	if n == 0 {
 		if target != "" && compose.Has(cc, target) {
-			if mode == compose.Patch {
+			if local {
 				if err := pullBlocked(cc, target, true); err != nil {
 					return true, err
 				}
@@ -224,7 +226,7 @@ func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mo
 		}
 		return false, fmt.Errorf("'%s' not in the main compose file; its image: lines are: %s", from, cut(strings.Join(compose.ImageLines(cc), ","), 200))
 	}
-	if mode == compose.Patch {
+	if local {
 		if err := pullBlocked(cc, from, false); err != nil {
 			return false, err
 		}
@@ -243,17 +245,23 @@ func (e *Engine) retarget(ctx context.Context, eid, pid, from, target string, mo
 // switchProjects points every project in conts from img at its -patched / plain upstream
 // tag and queues a deploy. Returns the containers of projects that couldn't be switched.
 func (e *Engine) switchProjects(ctx context.Context, c Candidate, img string, mode compose.Mode, conts []ContRef, label string, okSt Status) []ContRef {
-	var target, to string
 	if mode == compose.Patch {
-		target, to = imageref.Patched(img, e.Opt.Suffix), "-"+e.Opt.Suffix
-	} else {
-		target, to = imageref.Upstream(img, e.Opt.Suffix), "upstream"
+		return e.moveProjects(ctx, c, img, imageref.Patched(img, e.Opt.Suffix), string(mode), "-"+e.Opt.Suffix, conts, label, okSt)
 	}
+	return e.moveProjects(ctx, c, img, imageref.Upstream(img, e.Opt.Suffix), string(mode), "upstream", conts, label, okSt)
+}
+
+// moveProjects points every project in conts from img at target and queues a deploy
+// (no pull: target is local by now). how names the move in messages ("patch",
+// "new tag"…) and to the target in the result ("-patched", "18.30"…). Returns the
+// containers of projects that couldn't be switched.
+func (e *Engine) moveProjects(ctx context.Context, c Candidate, img, target, how, to string, conts []ContRef, label string, okSt Status) []ContRef {
+	mode := how
 	want := e.imageID(ctx, c.AgentID, target)
 	var failed []ContRef
 	for _, pid := range projectsOf(conts) {
 		p := e.projectName(c.AgentID, pid)
-		already, err := e.retarget(ctx, c.AgentID, pid, img, target, mode)
+		already, err := e.retarget(ctx, c.AgentID, pid, img, target)
 		if pe := (*pullPolicyError)(nil); errors.As(err, &pe) && pe.already {
 			// Arcane's updater would pull the -patched tag too, so don't fall back to it
 			e.record(Fail, c.AgentName, img, fmt.Sprintf("%s: compose already uses %s, but it can't be deployed: %s", p, target, err))
@@ -310,39 +318,54 @@ func (e *Engine) pull(ctx context.Context, en, eid, ref string) error {
 func (e *Engine) applyRegular(ctx context.Context, c Candidate) {
 	eid, en, img := c.AgentID, c.AgentName, c.Image
 	inf := resultInfo(c.Info)
-	pref := imageref.Patched(img, e.Opt.Suffix)
+	// src is the image to run: img's new digest, or for a service following version
+	// tags the newer tag (Arcane's updater would rewrite the compose tag itself).
+	src := img
+	if c.NewTag != "" {
+		src = imageref.WithTag(img, c.NewTag)
+	}
+	pref := imageref.Patched(src, e.Opt.Suffix)
 	// Only compose services can be pointed at a -patched tag; everything else updates as before.
 	if !e.Opt.AutoPatch || !e.patchAPI || pref == "" || len(projectsOf(c.Containers)) == 0 || IsArcane(img) {
 		e.upgradeAndRecord(ctx, c, c.Containers, "", OK)
 		return
 	}
+	// unpatched: the same tag goes through Arcane's updater; a new tag is a compose
+	// switch (pulled already), with Arcane's updater for what can't be switched
+	unpatched := func(note string, st Status) {
+		if c.NewTag == "" {
+			e.upgradeAndRecord(ctx, c, c.Containers, note, st)
+			return
+		}
+		e.moveRest(ctx, c, src, "new tag", fmt.Sprintf("updated (%s), %s", inf, note), st)
+	}
 
-	pre := e.imageID(ctx, eid, img)
-	if err := e.pull(ctx, en, eid, img); err != nil {
+	pre := e.imageID(ctx, eid, src)
+	if err := e.pull(ctx, en, eid, src); err != nil {
 		e.upgradeAndRecord(ctx, c, c.Containers, "pull for vuln scan failed, not scanned", Warn)
 		return
 	}
-	nw := e.imageID(ctx, eid, img)
+	nw := e.imageID(ctx, eid, src)
 	if nw == "" {
 		e.upgradeAndRecord(ctx, c, c.Containers, "pulled, but can't find the image in Arcane, not scanned", Warn)
 		return
 	}
 	if nw == pre {
-		e.info("[%s] %s: pull didn't change the local image; scanning it anyway", en, img)
+		e.info("[%s] %s: pull didn't change the local image; scanning it anyway", en, src)
 	}
 
-	fx := e.scanFixable(ctx, eid, en, img, nw)
+	fx := e.scanFixable(ctx, eid, en, src, nw)
 	if fx == 0 {
-		e.upgradeAndRecord(ctx, c, c.Containers, "scan: no fixable OS vulns"+e.sevNote(), OK)
+		unpatched("scan: no fixable OS vulns"+e.sevNote(), OK)
 		return
 	}
-	pr := e.runPatch(ctx, eid, en, img, nw, pref)
+	pr := e.runPatch(ctx, eid, en, src, nw, pref)
 	if pr.err != "" {
-		e.upgradeAndRecord(ctx, c, c.Containers, fmt.Sprintf("%s but patch failed: %s — running UNPATCHED", fxNote(fx), cut(pr.err, 160)), Warn)
+		unpatched(fmt.Sprintf("%s but patch failed: %s — running UNPATCHED", fxNote(fx), cut(pr.err, 160)), Warn)
 		return
 	}
 	if pr.rec.PackagesUpdated != nil && *pr.rec.PackagesUpdated == 0 {
-		e.upgradeAndRecord(ctx, c, c.Containers, "Copacetic found nothing to update, kept unpatched", OK)
+		unpatched("Copacetic found nothing to update, kept unpatched", OK)
 		return
 	}
 
@@ -351,10 +374,24 @@ func (e *Engine) applyRegular(ctx context.Context, c Candidate) {
 	if n := pr.pkgsNote(); n != "" {
 		label += " (" + n + ")"
 	}
-	rest := e.switchProjects(ctx, c, img, compose.Patch, c.Containers, label, OK)
+	to := "-" + e.Opt.Suffix
+	if c.NewTag != "" {
+		to = imageref.Tag(pref)
+	}
+	rest := e.moveProjects(ctx, c, img, pref, string(compose.Patch), to, c.Containers, label, OK)
 	rest = append(rest, contsIn(c.Containers, "")...)
 	if len(rest) > 0 {
 		e.upgradeAndRecord(ctx, c, rest, "these run UNPATCHED (standalone or compose not switchable)", Warn)
+	}
+}
+
+// moveRest switches c's compose projects to target and hands whatever can't be switched
+// (standalone containers, unswitchable projects) to Arcane's updater.
+func (e *Engine) moveRest(ctx context.Context, c Candidate, target, how, label string, st Status) {
+	rest := e.moveProjects(ctx, c, c.Image, target, how, imageref.Tag(target), c.Containers, label, st)
+	rest = append(rest, contsIn(c.Containers, "")...)
+	if len(rest) > 0 {
+		e.upgradeAndRecord(ctx, c, rest, "these weren't switched by arcane-update (standalone or compose not switchable)", Warn)
 	}
 }
 
@@ -363,6 +400,18 @@ func (e *Engine) applyPatched(ctx context.Context, c Candidate) {
 	inf := resultInfo(c.Info)
 	conts := c.Containers
 	sfx := "-" + e.Opt.Suffix
+	// plain is the unpatched image to fall back to and pref the -patched one to build:
+	// img's own tags, or the newer version tag's when the service follows tags
+	plain, pref := imageref.Upstream(img, e.Opt.Suffix), img
+	if c.NewTag != "" {
+		plain, pref = up, imageref.Patched(up, e.Opt.Suffix)
+	}
+	toPlain := func(label string, st Status) []ContRef {
+		if c.NewTag == "" {
+			return e.switchProjects(ctx, c, img, compose.Unpatch, conts, label, st)
+		}
+		return e.moveProjects(ctx, c, img, plain, "new tag", imageref.Tag(plain), conts, label, st)
+	}
 	if !e.patchAPI {
 		e.record(Fail, en, img, "upstream has an update, but the patch API wasn't found — patch by hand")
 		return
@@ -379,7 +428,8 @@ func (e *Engine) applyPatched(ctx context.Context, c Candidate) {
 	}
 	// Nothing new pulled (or upstream wasn't local, so we can't tell from the pull):
 	// decide from patch history whether -patched already holds this upstream image.
-	if newUp == preUp || preUp == "" {
+	// (A new tag always gets its own -patched image.)
+	if c.NewTag == "" && (newUp == preUp || preUp == "") {
 		pf := e.patchedFrom(ctx, eid, img, newUp)
 		if pf == "yes" || (pf == "unknown" && preUp != "") {
 			cl, _ := e.C.Containers(ctx, eid, false)
@@ -398,8 +448,7 @@ func (e *Engine) applyPatched(ctx context.Context, c Candidate) {
 	fx := e.scanFixable(ctx, eid, en, up, newUp)
 	if e.Opt.AutoPatch && fx == 0 && len(projectsOf(conts)) > 0 {
 		// nothing left to patch: run the plain upstream image (next run treats it as regular again)
-		failed := e.switchProjects(ctx, c, img, compose.Unpatch, conts,
-			fmt.Sprintf("new upstream (%s) has no fixable OS vulns%s, patch not needed", inf, e.sevNote()), OK)
+		failed := toPlain(fmt.Sprintf("new upstream (%s) has no fixable OS vulns%s, patch not needed", inf, e.sevNote()), OK)
 		sa := contsIn(conts, "")
 		if len(failed) == 0 {
 			if len(sa) > 0 {
@@ -411,13 +460,21 @@ func (e *Engine) applyPatched(ctx context.Context, c Candidate) {
 		conts = failed
 	}
 
-	pr := e.runPatch(ctx, eid, en, up, newUp, img)
+	pr := e.runPatch(ctx, eid, en, up, newUp, pref)
 	if pr.err == "" {
 		label := "patched new upstream (" + inf
 		if n := pr.pkgsNote(); n != "" {
 			label += "; " + n
 		}
-		e.redeployProjects(ctx, c, conts, label+")")
+		label += ")"
+		if c.NewTag == "" {
+			e.redeployProjects(ctx, c, conts, label)
+			return
+		}
+		e.moveProjects(ctx, c, img, pref, "new tag", imageref.Tag(pref), conts, label, OK)
+		if sa := contsIn(conts, ""); len(sa) > 0 {
+			e.record(Warn, en, img, fmt.Sprintf("standalone container(s) not switched to %s, do by hand: %s", pref, names(sa)))
+		}
 		return
 	}
 
@@ -433,8 +490,8 @@ func (e *Engine) applyPatched(ctx context.Context, c Candidate) {
 		return
 	}
 	if e.Opt.Fallback == FallbackAlways ||
-		e.UI.Confirm(ctx, fmt.Sprintf("Patch of %s failed. Switch [%s] on %s to unpatched %s and redeploy?", up, strings.Join(ps, ","), en, up)) {
-		e.switchProjects(ctx, c, img, compose.Unpatch, conts, "patch failed → now running UNPATCHED "+up, Warn)
+		e.UI.Confirm(ctx, fmt.Sprintf("Patch of %s failed. Switch [%s] on %s to unpatched %s and redeploy?", up, strings.Join(ps, ","), en, plain)) {
+		toPlain("patch failed → now running UNPATCHED "+plain, Warn)
 	} else {
 		e.record(Skip, en, img, "left on old patched image (you declined fallback)")
 	}

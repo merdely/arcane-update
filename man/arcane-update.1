@@ -43,6 +43,22 @@ is not switched to it; it is updated unpatched, with a warning to remove the
 line or set it to
 .BR missing .
 .PP
+A compose service pinned to a version follows newer version tags when it has
+Arcane's updater labels,
+.B \%com.getarcaneapp.arcane.updater.strategy: tag
+(optionally
+.B .constraint
+and
+.BR .tag\-pattern ).
+It is then updated like any other image: the new tag is pulled, scanned and
+patched, and compose moves to the new tag's
+.B \-patched
+tag (or the plain new tag).
+For
+.B \-patched
+services, whose upstream Arcane doesn't check, the tags are listed from the
+registry, anonymously or with the credentials in the Docker config file.
+.PP
 Each changed project is deployed once per run, after all of its images are
 handled, and every updated container is checked to be running its new
 image (force-recreating once if not).
@@ -461,6 +477,12 @@ The last command-line run's results: status, agent, image, detail, tab separated
 .TP
 .I ~/.local/state/arcane\-update/runs/
 Web UI run history, one JSON file per run.
+.TP
+.I ~/.docker/config.json
+Registry credentials ("auths") for listing the tags of
+.B \-patched
+services that follow version tags; the directory can be set with
+.BR \%DOCKER_CONFIG .
 .SH EXIT STATUS
 .TP
 .B 0

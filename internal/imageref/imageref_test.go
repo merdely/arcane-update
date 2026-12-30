@@ -44,3 +44,14 @@ func TestPatchedUpstreamName(t *testing.T) {
 		t.Error("IsImageID ref")
 	}
 }
+
+func TestTag(t *testing.T) {
+	for in, want := range map[string]string{"ghcr.io/a/b:18.29": "18.29", "nginx": "latest", "reg:5000/app": "latest", "reg:5000/app:2": "2", "x@sha256:abc": ""} {
+		if got := Tag(in); got != want {
+			t.Errorf("Tag(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := WithTag("reg:5000/app:2-patched", "3"); got != "reg:5000/app:3" {
+		t.Errorf("WithTag: %q", got)
+	}
+}

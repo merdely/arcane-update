@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -421,4 +422,124 @@ func TestPullPolicyBlocksRedeploy(t *testing.T) {
 	f.projects[1].Compose = "services:\n  bar:\n    image: \"" + barRef + "\"\n    pull_policy: always\n"
 	e, _ := f.run(opts())
 	find(t, e.Results(), Fail, barRef, "bar not redeployed: service bar has pull_policy: always")
+}
+
+const (
+	atuin   = "ghcr.io/atuinsh/atuin"
+	atuin29 = atuin + ":18.29"
+	atuin30 = atuin + ":18.30"
+)
+
+// A compose service following version tags (updater.strategy: tag): Arcane reports
+// the newer tag. arcane-update pulls, scans and patches the new tag, and moves compose
+// to its -patched tag.
+func tagFake(t *testing.T) *fake {
+	f := newFake(t)
+	f.image(atuin29, "sha256:a29")
+	f.upstream(atuin30, "sha256:a30")
+	f.container("atuin", atuin29, "atuin", "atuin", &arcane.UpdateInfo{HasUpdate: true, UpdateType: "tag", CurrentVersion: "18.29", LatestVersion: "18.30"})
+	f.conts[0].Labels["com.getarcaneapp.arcane.updater.strategy"] = "tag"
+	f.project("p1", "atuin", "services:\n  atuin:\n    image: "+atuin29+"   # pinned\n")
+	return f
+}
+
+func TestTagUpdatePatched(t *testing.T) {
+	f := tagFake(t)
+	e, cands := f.run(opts())
+	if len(cands) != 1 || cands[0].NewTag != "18.30" || cands[0].Info != "18.29 → 18.30 (new tag)" {
+		t.Fatalf("candidates: %+v", cands)
+	}
+	find(t, e.Results(), OK, atuin29, "updated (18.29 → 18.30 (new tag)), patched 1 fixable vuln(s) (4 package(s) updated); compose → 18.30-patched, deployed atuin")
+	if got := f.compose("p1"); got != "services:\n  atuin:\n    image: "+atuin30+"-patched   # pinned\n" {
+		t.Errorf("compose:\n%s", got)
+	}
+	if c := f.cont("atuin"); c.ImageID != "sha256:patched1-of-sha256:a30" {
+		t.Errorf("atuin runs %+v", c)
+	}
+	if !slices.Contains(f.calls, "POST /api/agents/j1/images/pull") || len(f.listed) != 0 {
+		t.Errorf("calls %v, listed %v", f.calls, f.listed)
+	}
+}
+
+func TestTagUpdateNothingToPatch(t *testing.T) {
+	f := tagFake(t)
+	f.vulns["sha256:a30"] = []arcane.Vulnerability{}
+	e, _ := f.run(opts())
+	find(t, e.Results(), OK, atuin29, "updated (18.29 → 18.30 (new tag)), scan: no fixable OS vulns; compose → 18.30, deployed atuin")
+	if got := f.compose("p1"); !strings.Contains(got, "image: "+atuin30+"   # pinned") {
+		t.Errorf("compose:\n%s", got)
+	}
+	if c := f.cont("atuin"); c.ImageID != "sha256:a30" {
+		t.Errorf("atuin runs %+v", c)
+	}
+}
+
+// A -patched service following version tags: Arcane only checks the local -patched tag,
+// so arcane-update lists the upstream's tags itself and moves to the newest allowed.
+func patchedTagFake(t *testing.T) *fake {
+	f := newFake(t)
+	f.image(atuin29, "sha256:a29")
+	f.image(atuin29+"-patched", "sha256:p29")
+	f.upstream(atuin30, "sha256:a30")
+	f.tags = map[string][]string{atuin: {"18.28", "18.29", "18.30", "19.0", "latest"}}
+	f.patches = []arcane.PatchRecord{{ID: "x", OriginalRef: atuin29, OriginalImageID: "sha256:a29", PatchedRef: atuin29 + "-patched", Status: "completed"}}
+	f.container("atuin", atuin29+"-patched", "atuin", "atuin", nil)
+	f.conts[0].Labels["com.getarcaneapp.arcane.updater.strategy"] = "tag"
+	f.project("p1", "atuin", "services:\n  atuin:\n    image: "+atuin29+"-patched\n")
+	return f
+}
+
+func TestPatchedFollowsTags(t *testing.T) {
+	f := patchedTagFake(t)
+	e, cands := f.run(opts())
+	if len(cands) != 1 || cands[0].Upstream != atuin30 || cands[0].NewTag != "18.30" {
+		t.Fatalf("candidates: %+v", cands)
+	}
+	find(t, e.Results(), OK, atuin29+"-patched", "patched new upstream (upstream 18.29 → 18.30 (new tag); 4 package(s) updated); compose → 18.30-patched, deployed atuin")
+	if got := f.compose("p1"); got != "services:\n  atuin:\n    image: "+atuin30+"-patched\n" {
+		t.Errorf("compose:\n%s", got)
+	}
+	if c := f.cont("atuin"); c.ImageID != "sha256:patched1-of-sha256:a30" {
+		t.Errorf("atuin runs %+v", c)
+	}
+	if !slices.Equal(f.listed, []string{atuin}) {
+		t.Errorf("listed %v", f.listed)
+	}
+}
+
+func TestPatchedFollowsTagsPatchFails(t *testing.T) {
+	f := patchedTagFake(t)
+	f.failPatch = true
+	e, _ := f.run(opts()) // fallback always
+	res := e.Results()
+	find(t, res, Fail, atuin29+"-patched", "patch failed: copa exploded")
+	find(t, res, Warn, atuin29+"-patched", "patch failed → now running UNPATCHED "+atuin30+"; compose → 18.30, deployed atuin")
+	if c := f.cont("atuin"); c.ImageID != "sha256:a30" {
+		t.Errorf("atuin runs %+v", c)
+	}
+}
+
+func TestPatchedTagListFails(t *testing.T) {
+	f := patchedTagFake(t)
+	f.tagErr = errors.New("ghcr.io: 503 Service Unavailable")
+	_, cands := f.run(opts())
+	for _, c := range cands {
+		if c.NewTag != "" {
+			t.Errorf("candidate with a new tag: %+v", c)
+		}
+	}
+	if !slices.ContainsFunc(f.uiLines(), func(l string) bool {
+		return strings.Contains(l, "warn: [jupiter] couldn't list the tags of "+atuin+": ghcr.io: 503 Service Unavailable; checking the current tag only")
+	}) {
+		t.Errorf("no warning in %q", f.uiLines())
+	}
+}
+
+func TestPatchedWithoutLabelsListsNoTags(t *testing.T) {
+	f := patchedTagFake(t)
+	delete(f.conts[0].Labels, "com.getarcaneapp.arcane.updater.strategy")
+	f.run(opts())
+	if len(f.listed) != 0 {
+		t.Errorf("listed %v", f.listed)
+	}
 }
