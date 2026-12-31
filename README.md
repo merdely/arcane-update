@@ -32,6 +32,25 @@ raises the patch level in all three and commits it as `chore: bump version to
 vX.Y.Z` (`make bump VERSION=1.1.0` for any other version). Then tag the commit
 (`git tag v1.1.0`); the Dockerfile builds from that tag.
 
+### Releases and mirrors
+
+Pushing a tag like `v1.2.1` runs `.forgejo/workflows/build-release.yml`. It runs
+`make check`, builds static binaries for Linux (amd64, arm64), macOS (amd64, arm64),
+FreeBSD (amd64) and OpenBSD (amd64), and publishes the release. Each
+`arcane-update_<version>_<os>_<arch>.tar.gz` holds the binary, this README and the
+man page, and `arcane-update_<version>_checksums.txt` lists their SHA-256 sums. The
+tag must match the version in `internal/version/version.go` (`make version` prints
+it). `make dist` builds the same files in `dist/release/`.
+
+The same files then go to every mirror that is set up with `MIRROR_*` variables and
+secrets, along with the code; see the action `custom-mirror-push`.
+`.forgejo/workflows/mirror.yml` pushes the code after every push to `main`. Only
+src.erdely.in runs either workflow; mirrors build nothing themselves.
+
+Running the workflow again for a tag that is already published from the same commit
+builds nothing: it uses the published files and only updates the mirrors. Tick
+`rebuild` under "Run workflow" to build anyway.
+
 ## Web UI
 
 `arcane-update serve` does the same from a browser: pick agents and options, watch

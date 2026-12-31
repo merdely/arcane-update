@@ -9,10 +9,18 @@ ARGS    ?=
 IMAGE   ?= arcane-update:latest
 
 .DEFAULT_GOAL := build
-.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth man install uninstall docker bump clean
+.PHONY: help build test race vet fmt fmt-check check dry-run serve serve-noauth man install uninstall docker bump version dist clean
 
 # the files that carry the version; make bump keeps them in step
 VERSION_FILES := internal/version/version.go man/arcane-update.1 Dockerfile
+
+# release archives: make dist, run by .forgejo/workflows/build-release.yml
+RELEASE   := $(shell sed -n 's/^var Version = "\([^"]*\)"$$/\1/p' internal/version/version.go)
+SOURCES   := go.mod go.sum $(shell find cmd internal -type f)
+PLATFORMS := linux_amd64 linux_arm64 freebsd_amd64 openbsd_amd64 darwin_amd64 darwin_arm64
+DIST      := $(PLATFORMS:%=dist/release/$(BIN)_$(RELEASE)_%.tar.gz)
+# a static binary, without paths of the machine that built it
+STATIC    := CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w"
 
 help: ## list targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-13s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -80,5 +88,18 @@ bump: ## bump the version (code, man page, Dockerfile) and commit; VERSION=x.y.z
 	git commit -q -m "chore: bump version to v$$new" -- $(VERSION_FILES); \
 	echo "bumped $$cur -> $$new and committed; tag it with: git tag v$$new"
 
-clean: ## remove the built binary
-	rm -f $(BIN)
+version: ## print the version in internal/version/version.go
+	@echo $(RELEASE)
+
+# dist/release holds only files to publish: the release workflow uploads all of it
+dist: $(DIST) ## build release archives and checksums in dist/release/
+	cd dist/release && sha256sum $(notdir $(DIST)) > $(BIN)_$(RELEASE)_checksums.txt
+
+dist/release/$(BIN)_$(RELEASE)_%.tar.gz: $(SOURCES) README.md man/arcane-update.1
+	mkdir -p dist/release dist/build/$*
+	GOOS=$(word 1,$(subst _, ,$*)) GOARCH=$(word 2,$(subst _, ,$*)) $(STATIC) -o dist/build/$*/$(BIN) ./cmd/arcane-update
+	cp README.md man/arcane-update.1 dist/build/$*/
+	tar -C dist/build/$* -czf $@ $(BIN) README.md arcane-update.1
+
+clean: ## remove the built binary and dist/
+	rm -rf $(BIN) dist
