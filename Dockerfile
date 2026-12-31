@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG CONTAINER_VERSION=1.2.0
+ARG CONTAINER_VERSION=1.2.1
 ARG PROJECT=arcane-update
 ARG SRC_REPO=https://src.erdely.in/mike/${PROJECT}
 ARG SRC_REF=v${CONTAINER_VERSION}
